@@ -267,7 +267,7 @@ pub enum TriggerTransition<P> {
 ///   graceful shutdown.
 ///
 /// Override `run_as_service` only for hosts that cannot fit the
-/// `handle_step` model (e.g., `CronHost` which uses external callbacks).
+/// `handle_step` model. All built-in hosts use this model.
 ///
 /// # Built-in implementations
 ///
@@ -275,7 +275,7 @@ pub enum TriggerTransition<P> {
 /// |-----------------|-------------------------|---------|
 /// | `SignalHost`    | `tokio::sync::Notify`   | `()`    |
 /// | `TopicHost`     | `broadcast::Receiver`   | `T`     |
-/// | `CronHost`      | `tokio-cron-scheduler`  | `()`    |
+/// | `CronHost`      | Croner/Jiff + Tokio timer | `()` |
 /// | `WatchHost`     | State change detection  | `()`    |
 ///
 /// # User-defined hosts

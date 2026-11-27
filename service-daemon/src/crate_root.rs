@@ -103,8 +103,6 @@ pub mod __private {
     pub use futures;
     pub use linkme;
     pub use tokio;
-    #[cfg(feature = "cron")]
-    pub use tokio_cron_scheduler;
     pub use tokio_util;
     pub use uuid;
 }

@@ -13,8 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Public runtime snapshots, `TriggerMessage`, and `LogEvent` now use
   `jiff::Timestamp` instead of `chrono::DateTime<Utc>`. JSON timestamps remain
   RFC 3339 UTC strings; console timestamps, rotation, and archive dates retain
-  their local-time semantics. The optional cron scheduler still depends on
-  Chrono transitively.
+  their local-time semantics.
+- **Cron scheduling (breaking)**: Replaced `tokio-cron-scheduler` with Croner
+  using its Jiff backend. Cron expressions now use the system local timezone
+  instead of UTC. Hosts own their wait state, coalesce missed ticks, and use
+  `NoWildcard` DST classification with small-clock-rollback protection for
+  fixed jobs. Corrections larger than three hours reset the schedule position.
+  Removed the hidden `__private::tokio_cron_scheduler` re-export; the default
+  `cron` feature and expression-provider API remain available.
 
 ### Fixed
 

@@ -51,7 +51,7 @@ Policies communicate with the engine using a transition enum:
 
 | Template | Alias | Functionality |
 | :--- | :--- | :--- |
-| `Cron` | - | Time-based scheduling via `tokio-cron-scheduler` |
+| `Cron` | - | Local-calendar scheduling using Croner and Jiff |
 | `Queue` | `BQueue`, `BroadcastQueue` | Receives every message sent to the target queue |
 | `Watch` | `State` | Runs when watched provider state changes |
 | `Notify` | `Event`, `Signal` | Simple signal-based triggers |
@@ -61,6 +61,7 @@ Policies communicate with the engine using a transition enum:
 ### Cron Trigger
 
 Cron triggers receive a provider type that resolves to the cron expression.
+They require the `cron` Cargo feature, which is enabled by default.
 
 ```rust
 #[derive(Clone)]
@@ -73,6 +74,38 @@ async fn hourly_cleanup() -> anyhow::Result<()> {
     Ok(())
 }
 ```
+
+Expressions include a leading seconds field and may include a trailing year.
+For example, `0 0 9 * * *` runs at 09:00 in the **system's local timezone**.
+Aliases such as `@hourly` are also supported. When both day-of-month and
+day-of-week are restricted, both conditions must match. Legacy step syntax
+such as `0/30 * * * * *` remains accepted.
+
+Cron uses calendar time, rather than a fixed elapsed-time interval:
+
+- During a running trigger generation, missed occurrences from delayed polling
+  or execution backpressure coalesce into at most one event. A new generation
+  starts from its current time and does not replay downtime.
+- Fixed-time jobs use Croner's `NoWildcard` classification: seconds, minutes,
+  and hours contain neither `*` nor `/`. Lists and ranges count as fixed-time;
+  stepped ranges count as interval jobs.
+- When DST skips a fixed scheduled time, Croner moves it to the first valid
+  time after the gap if the resulting date still satisfies the expression.
+  Fixed jobs run once in a repeated DST interval. Wildcard/interval jobs run
+  on both passes of matching local times; `@hourly` is an interval job.
+- For clock rollbacks of up to three hours, fixed-time jobs do not repeat in
+  the already-observed interval. Wildcard/interval jobs follow the new clock.
+  Corrections larger than three hours, forward or backward, discard the old
+  scheduling position and calculate from the corrected time.
+
+These guarantees are local to one trigger generation; there is no persistent
+execution history. A finite expression with no future occurrence idles until
+shutdown or a clock correction makes it relevant again. Invalid expressions
+fail trigger setup with a fatal configuration error.
+
+**Migration:** Cron schedules previously used UTC. They now use the system's
+local timezone, consistent with local-calendar logging. Review schedules when
+deploying on hosts whose timezone is not UTC.
 
 ### Queue Triggers
 

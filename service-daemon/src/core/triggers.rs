@@ -21,8 +21,6 @@ use futures::future::BoxFuture;
 use std::any::{Any, TypeId};
 use std::ops::Deref;
 use std::sync::Arc;
-#[cfg(feature = "cron")]
-use tokio::sync::Notify;
 use tokio::sync::{Mutex, broadcast};
 use tracing::warn;
 #[cfg(feature = "cron")]
@@ -173,43 +171,199 @@ where
 // ===========================================================================
 
 #[cfg(feature = "cron")]
-use tokio::sync::OnceCell;
-/// Cron-based scheduled trigger host.
+use croner::{
+    Cron, JobType,
+    errors::CronError,
+    parser::{CronParser, FixedTimeRule, Seconds},
+};
+#[cfg(feature = "cron")]
+use jiff::{ZonedDateTime, civil::DateTime};
+#[cfg(feature = "cron")]
+use std::time::Duration;
+#[cfg(feature = "cron")]
+use tokio::time::Instant;
+
+/// Local-calendar cron trigger backed by Croner and Jiff.
 ///
-/// Registers a job with the shared `tokio-cron-scheduler` and fires the
-/// handler on each cron tick.
-///
-/// All initialisation (scheduler acquisition, job creation, job registration)
-/// happens in `setup`. The `handle_step` body is a single `notified().await`.
+/// Each host owns its schedule and waiting progress. Missed ticks coalesce into
+/// at most one event; there is no process-wide scheduler or callback bridge.
+/// Fixed-time jobs use Croner's `NoWildcard` DST classification. Small clock
+/// rollbacks suppress repeated fixed-time runs; wildcard jobs follow the new
+/// clock. Corrections larger than three hours reset the scheduling position.
 ///
 /// # Aliases
 /// `TT::Cron`.
 #[cfg(feature = "cron")]
-use tokio_cron_scheduler::{Job, JobScheduler};
-
-#[cfg(feature = "cron")]
 pub struct CronHost {
-    /// Bridge between the cron callback and our event loop.
-    bridge: Arc<Notify>,
+    cron: Cron,
+    next: Option<ZonedDateTime>,
+    observed: ZonedDateTime,
+    observed_tick: Instant,
+    suppress_until: Option<DateTime>,
 }
 
-/// Process-wide cron scheduler shared by all trigger hosts.
-///
-/// The daemon owns the process, so a single `OnceCell` scheduler is fine.
-/// Multiple `ServiceDaemon` instances (rare) will share this scheduler.
 #[cfg(feature = "cron")]
-static SHARED_SCHEDULER: OnceCell<JobScheduler> = OnceCell::const_new();
+impl CronHost {
+    // Recheck wall time even for distant schedules: Tokio timers use a
+    // monotonic clock and cannot themselves notice a system-clock correction.
+    const CLOCK_RECHECK: Duration = Duration::from_secs(1);
+    const THREE_HOURS_NS: i128 = 3 * 60 * 60 * 1_000_000_000;
 
-#[cfg(feature = "cron")]
-async fn get_shared_scheduler() -> Result<JobScheduler> {
-    SHARED_SCHEDULER
-        .get_or_try_init(|| async {
-            let sched = JobScheduler::new().await?;
-            sched.start().await?;
-            Ok::<_, Error>(sched)
-        })
-        .await
-        .cloned()
+    fn new_at(schedule: &str, now: ZonedDateTime, tick: Instant) -> Result<Self> {
+        let cron = CronParser::builder()
+            .seconds(Seconds::Required)
+            .dom_and_dow(true)
+            .sloppy_ranges(true)
+            .fixed_time_rule(FixedTimeRule::NoWildcard)
+            .build()
+            .parse(schedule)?;
+        let mut host = Self {
+            cron,
+            next: None,
+            observed: now.clone(),
+            observed_tick: tick,
+            suppress_until: None,
+        };
+        host.next = host.next_after(&now, false)?;
+        Ok(host)
+    }
+
+    fn next_after(&self, now: &ZonedDateTime, inclusive: bool) -> Result<Option<ZonedDateTime>> {
+        let start = match self.suppress_until {
+            Some(boundary) if boundary > now.datetime() => {
+                boundary.to_zoned_datetime(now.time_zone().clone())?
+            }
+            _ => now.clone(),
+        };
+        let mut next = match self
+            .cron
+            .find_next_occurrence(&start, inclusive && start == *now)
+        {
+            Ok(next) => Some(next),
+            // Finite year expressions and impossible dates have no future
+            // occurrence. Keep observing the clock so a large correction can
+            // make a finite expression relevant again, without a retry loop.
+            Err(CronError::TimeSearchLimitExceeded) => None,
+            Err(error) => return Err(error.into()),
+        };
+        let large_fold = |offset| {
+            matches!(offset,
+                jiff::tz::AmbiguousOffset::Fold { before, after }
+                    if i128::from(before.seconds() - after.seconds()) * 1_000_000_000 > Self::THREE_HOURS_NS
+            )
+        };
+        let ambiguous = start.time_zone().to_ambiguous_timestamp(start.datetime());
+        if self.cron.determine_job_type() == JobType::FixedTime
+            && large_fold(ambiguous.offset())
+            && ambiguous.later()? == start.timestamp()
+        {
+            // Croner always suppresses the second fixed-time DST occurrence.
+            // A fold larger than three hours is instead a major correction:
+            // ask Croner for the civil match and Jiff for its later instant.
+            match self
+                .cron
+                .find_next_occurrence(&start.datetime(), inclusive && start == *now)
+            {
+                Ok(civil) => {
+                    let candidate = start.time_zone().to_ambiguous_zoned_datetime(civil);
+                    if large_fold(candidate.offset()) {
+                        let candidate = candidate.later()?;
+                        if next
+                            .as_ref()
+                            .is_none_or(|next| candidate.timestamp() < next.timestamp())
+                        {
+                            next = Some(candidate);
+                        }
+                    }
+                }
+                Err(CronError::TimeSearchLimitExceeded) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(next)
+    }
+
+    /// Observe both clocks and accept at most one event, updating all progress
+    /// synchronously before returning. Dropping `handle_step` never loses it.
+    fn advance(&mut self, now: ZonedDateTime, tick: Instant) -> Result<bool> {
+        let elapsed = tick.saturating_duration_since(self.observed_tick);
+        let local_elapsed = now
+            .datetime()
+            .duration_since(self.observed.datetime())
+            .as_nanos();
+        let correction = local_elapsed - elapsed.as_nanos() as i128;
+        let large_correction = correction.abs() > Self::THREE_HOURS_NS;
+        let backwards = local_elapsed < 0 || correction <= -1_000_000_000;
+        let instant_elapsed = now
+            .timestamp()
+            .duration_since(self.observed.timestamp())
+            .as_nanos();
+        let clock_backwards =
+            instant_elapsed < 0 || instant_elapsed - elapsed.as_nanos() as i128 <= -1_000_000_000;
+        let zone_changed = now.time_zone() != self.observed.time_zone();
+        let fixed = self.cron.determine_job_type() == JobType::FixedTime;
+
+        if large_correction {
+            self.suppress_until = None;
+        } else if backwards && fixed {
+            self.suppress_until = Some(
+                self.suppress_until
+                    .map_or(self.observed.datetime(), |previous| {
+                        previous.max(self.observed.datetime())
+                    }),
+            );
+        }
+        if self
+            .suppress_until
+            .is_some_and(|boundary| now.datetime() >= boundary)
+        {
+            self.suppress_until = None;
+        }
+        self.observed = now.clone();
+        self.observed_tick = tick;
+
+        if large_correction || zone_changed || (clock_backwards && !fixed) {
+            // A major correction abandons the old timeline. Wildcard jobs may
+            // run again at matching times after a small rollback as well.
+            let current_second = jiff::Timestamp::from_second(now.timestamp().as_second())?
+                .to_zoned_datetime(now.time_zone().clone());
+            self.next = self.next_after(&current_second, true)?;
+        }
+        let Some(next) = &self.next else {
+            return Ok(false);
+        };
+        if next.timestamp() > now.timestamp() {
+            return Ok(false);
+        }
+        let suppressed = self
+            .suppress_until
+            .is_some_and(|boundary| next.datetime() <= boundary);
+        // Resume strictly after now, rather than replaying each missed tick.
+        self.next = self.next_after(&now, false)?;
+        if self.next.is_none() {
+            info!(schedule = %self.cron.pattern, "Cron schedule has no future occurrence; waiting for shutdown or clock correction");
+        }
+        Ok(!suppressed)
+    }
+
+    async fn wait_next(&mut self) -> TriggerTransition<()> {
+        loop {
+            let now = ZonedDateTime::now();
+            match self.advance(now.clone(), Instant::now()) {
+                Ok(true) => return TriggerTransition::Next((), None),
+                Ok(false) => {}
+                Err(error) => {
+                    error!(schedule = %self.cron.pattern, %error, "Cron time calculation failed; stopping trigger");
+                    return TriggerTransition::Stop;
+                }
+            }
+            let delay = self.next.as_ref().map_or(Self::CLOCK_RECHECK, |next| {
+                Duration::try_from(next.timestamp().duration_since(now.timestamp()))
+                    .map_or(Self::CLOCK_RECHECK, |delay| delay.min(Self::CLOCK_RECHECK))
+            });
+            tokio::time::sleep(delay).await;
+        }
+    }
 }
 
 #[cfg(feature = "cron")]
@@ -221,44 +375,19 @@ where
 
     fn setup(target: Arc<T>) -> BoxFuture<'static, Result<Self>> {
         Box::pin(async move {
-            let notify = Arc::new(Notify::new());
-            let notify_for_job = notify.clone();
             let schedule = target.to_string();
-
-            // Any failure from here on is a configuration error (invalid cron
-            // expression, scheduler init failure). Surface it as a fatal
-            // service error so the supervisor stops retrying instead of
-            // silently masking a broken trigger.
-            fn to_fatal(schedule: &str, source: Error) -> Error {
-                error!(
-                    schedule = %schedule,
-                    error = %source,
-                    "CronHost setup failed; trigger will not fire. Check cron expression and scheduler state."
-                );
-                anyhow::Error::new(ServiceError::Fatal(format!(
-                    "CronHost setup failed for schedule '{schedule}': {source}"
-                )))
+            let host = Self::new_at(&schedule, ZonedDateTime::now(), Instant::now())
+                .map_err(|source| {
+                    error!(%schedule, error = %source, "CronHost setup failed; trigger will not fire");
+                    Error::new(ServiceError::Fatal(format!(
+                        "CronHost setup failed for schedule '{schedule}': {source}"
+                    )))
+                })?;
+            info!(%schedule, timezone = ?host.observed.time_zone(), "Initialized local cron schedule");
+            if host.next.is_none() {
+                warn!(%schedule, "Cron schedule has no future occurrence");
             }
-
-            let sched = get_shared_scheduler()
-                .await
-                .map_err(|e| to_fatal(&schedule, e))?;
-
-            let job = Job::new_async(&schedule, move |_uuid, _lock| {
-                let n = notify_for_job.clone();
-                Box::pin(async move {
-                    n.notify_waiters();
-                })
-            })
-            .map_err(|e| to_fatal(&schedule, anyhow::Error::new(e)))?;
-
-            sched
-                .add(job)
-                .await
-                .map_err(|e| to_fatal(&schedule, anyhow::Error::new(e)))?;
-            info!("Registered cron job with schedule '{}'", schedule);
-
-            Ok(CronHost { bridge: notify })
+            Ok(host)
         })
     }
 
@@ -266,10 +395,7 @@ where
         &'a mut self,
         _target: &'a Arc<T>,
     ) -> BoxFuture<'a, TriggerTransition<Self::Payload>> {
-        Box::pin(async move {
-            self.bridge.notified().await;
-            TriggerTransition::Next((), None)
-        })
+        Box::pin(self.wait_next())
     }
 }
 
@@ -313,6 +439,366 @@ mod tests {
     use super::*;
     use std::num::NonZeroUsize;
     use std::time::Duration;
+
+    #[cfg(feature = "cron")]
+    mod cron {
+        use super::*;
+        use jiff::ZonedDateTime;
+        use tokio::time::Instant;
+
+        fn zoned(value: &str) -> ZonedDateTime {
+            value.parse().unwrap()
+        }
+
+        fn check_steps(schedule: &str, start: &str, steps: &[(&str, u64, bool)]) {
+            let tick = Instant::now();
+            let mut host = CronHost::new_at(schedule, zoned(start), tick).unwrap();
+            for &(time, elapsed, expected) in steps {
+                assert_eq!(
+                    host.advance(zoned(time), tick + Duration::from_secs(elapsed))
+                        .unwrap(),
+                    expected,
+                    "schedule {schedule}, observation {time}",
+                );
+            }
+        }
+
+        #[test]
+        fn cron_no_wildcard_lists_suppress_the_second_dst_occurrence() {
+            check_steps(
+                "0 30 1,13 * * *",
+                "2026-11-01T01:29:59-04:00[America/New_York]",
+                &[
+                    ("2026-11-01T01:30:00-04:00[America/New_York]", 1, true),
+                    ("2026-11-01T01:00:00-05:00[America/New_York]", 1801, false),
+                    ("2026-11-01T01:30:00-05:00[America/New_York]", 3601, false),
+                    ("2026-11-01T13:30:00-05:00[America/New_York]", 46801, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_wildcards_and_hourly_alias_run_in_both_dst_passes() {
+            for (schedule, missed_in_first_hour) in [("0 */15 * * * *", true), ("@hourly", false)] {
+                check_steps(
+                    schedule,
+                    "2026-11-01T00:59:59-04:00[America/New_York]",
+                    &[
+                        ("2026-11-01T01:00:00.25-04:00[America/New_York]", 1, true),
+                        (
+                            "2026-11-01T01:59:59-04:00[America/New_York]",
+                            3600,
+                            missed_in_first_hour,
+                        ),
+                        ("2026-11-01T01:00:00.25-05:00[America/New_York]", 3601, true),
+                        ("2026-11-01T01:00:00.5-05:00[America/New_York]", 3601, false),
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn cron_no_wildcard_stepped_ranges_remain_interval_jobs() {
+            check_steps(
+                "0 0 0-23/2 * * *",
+                "2026-10-25T01:59:59+02:00[Europe/Berlin]",
+                &[
+                    ("2026-10-25T02:00:00+02:00[Europe/Berlin]", 1, true),
+                    ("2026-10-25T02:00:00+01:00[Europe/Berlin]", 3601, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_spring_gap_fixed_jobs_coalesce_and_wildcards_resume() {
+            for schedule in ["0 15,30 2 * * *", "0 */15 * * * *"] {
+                check_steps(
+                    schedule,
+                    "2026-03-08T01:59:59-05:00[America/New_York]",
+                    &[
+                        ("2026-03-08T03:00:00-04:00[America/New_York]", 1, true),
+                        ("2026-03-08T03:00:00-04:00[America/New_York]", 1, false),
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn cron_wildcards_repeat_after_a_manual_clock_rollback() {
+            check_steps(
+                "0 */5 * * * *",
+                "2026-11-27T09:59:59+00:00[UTC]",
+                &[
+                    ("2026-11-27T10:00:00+00:00[UTC]", 1, true),
+                    ("2026-11-27T09:55:00.25+00:00[UTC]", 2, true),
+                    ("2026-11-27T09:55:00.5+00:00[UTC]", 2, false),
+                    ("2026-11-27T10:00:00+00:00[UTC]", 302, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_exact_three_hour_rollback_still_protects_fixed_jobs() {
+            check_steps(
+                "0 0 10 * * *",
+                "2026-11-27T09:59:59+00:00[UTC]",
+                &[
+                    ("2026-11-27T10:00:00+00:00[UTC]", 1, true),
+                    ("2026-11-27T07:00:01+00:00[UTC]", 2, false),
+                    ("2026-11-27T10:00:00+00:00[UTC]", 10801, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_large_rollback_resets_fixed_job_protection() {
+            check_steps(
+                "0 0 10 * * *",
+                "2026-11-27T09:59:59+00:00[UTC]",
+                &[
+                    ("2026-11-27T10:00:00+00:00[UTC]", 1, true),
+                    ("2026-11-27T06:59:59+00:00[UTC]", 2, false),
+                    ("2026-11-27T10:00:00+00:00[UTC]", 10803, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_large_timezone_rollback_uses_the_new_calendar_position() {
+            // Kwajalein repeated 23 hours when moving across the date line.
+            check_steps(
+                "0 0 2 * * *",
+                "1969-09-30T23:59:59+11:00[Pacific/Kwajalein]",
+                &[
+                    ("1969-09-30T01:00:00-12:00[Pacific/Kwajalein]", 1, false),
+                    ("1969-09-30T02:00:00-12:00[Pacific/Kwajalein]", 3601, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_small_forward_jump_coalesces_but_large_correction_discards_old_ticks() {
+            check_steps(
+                "0 0 10,11,12 * * *",
+                "2026-11-27T09:59:59+00:00[UTC]",
+                &[
+                    ("2026-11-27T12:30:00+00:00[UTC]", 1, true),
+                    ("2026-11-27T12:30:00+00:00[UTC]", 1, false),
+                ],
+            );
+            check_steps(
+                "0 0 1 * * *",
+                "2026-11-27T00:59:59+00:00[UTC]",
+                &[("2026-11-27T05:00:01+00:00[UTC]", 1, false)],
+            );
+        }
+
+        #[test]
+        fn cron_long_backpressure_is_not_a_clock_correction() {
+            check_steps(
+                "0 * * * * *",
+                "2026-11-27T10:00:00+00:00[UTC]",
+                &[
+                    ("2026-11-27T15:00:30+00:00[UTC]", 18030, true),
+                    ("2026-11-27T15:00:30+00:00[UTC]", 18030, false),
+                    ("2026-11-27T15:01:00+00:00[UTC]", 18060, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_restart_does_not_replay_downtime_and_finite_schedules_idle() {
+            check_steps(
+                "0 * * * * *",
+                "2026-11-27T12:05:30+00:00[UTC]",
+                &[
+                    ("2026-11-27T12:05:30+00:00[UTC]", 0, false),
+                    ("2026-11-27T12:06:00+00:00[UTC]", 30, true),
+                ],
+            );
+            check_steps(
+                "0 0 0 1 1 * 2027",
+                "2026-12-31T23:59:59+00:00[UTC]",
+                &[
+                    ("2027-01-01T00:00:00+00:00[UTC]", 1, true),
+                    ("2027-01-01T00:00:01+00:00[UTC]", 2, false),
+                    ("2026-12-31T20:00:00+00:00[UTC]", 3, false),
+                    ("2027-01-01T00:00:00+00:00[UTC]", 14403, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn cron_preserves_seconds_dom_and_dow_and_legacy_step_syntax() {
+            let tick = Instant::now();
+            let now = zoned("2026-11-27T00:00:01+00:00[UTC]");
+            let host = CronHost::new_at("0 0 0 1 * MON", now.clone(), tick).unwrap();
+            assert_eq!(host.next.unwrap(), zoned("2027-02-01T00:00:00+00:00[UTC]"));
+            let host = CronHost::new_at("0/30 * * * * *", now.clone(), tick).unwrap();
+            assert_eq!(host.next.unwrap(), zoned("2026-11-27T00:00:30+00:00[UTC]"));
+            assert!(CronHost::new_at("not a schedule", now.clone(), tick).is_err());
+            assert!(CronHost::new_at("30 2 * * *", now, tick).is_err());
+        }
+
+        #[derive(Clone)]
+        struct Schedule(String);
+
+        impl Deref for Schedule {
+            type Target = String;
+            fn deref(&self) -> &String {
+                &self.0
+            }
+        }
+
+        impl Provided for Schedule {
+            async fn resolve() -> std::result::Result<Arc<Self>, crate::ProviderInitError> {
+                unreachable!("CronHost tests construct the schedule provider directly")
+            }
+        }
+
+        #[tokio::test]
+        async fn cron_invalid_expression_is_a_fatal_setup_error() {
+            let result =
+                <CronHost as TriggerHost<Schedule>>::setup(Arc::new(Schedule("invalid".into())))
+                    .await;
+            let error = result.err().expect("invalid expression must fail setup");
+            assert!(matches!(
+                error.downcast_ref::<ServiceError>(),
+                Some(ServiceError::Fatal(_))
+            ));
+        }
+
+        #[tokio::test]
+        async fn cron_wait_cancellation_preserves_schedule_progress() {
+            use futures::FutureExt;
+            let now = ZonedDateTime::now();
+            let tick = Instant::now();
+            let mut host = CronHost::new_at("0 0 0 1 1 * 2099", now, tick).unwrap();
+            let expected = host.next.clone().unwrap();
+            for _ in 0..3 {
+                assert!(host.wait_next().now_or_never().is_none());
+                assert_eq!(host.next.as_ref(), Some(&expected));
+            }
+            let elapsed = Duration::try_from(
+                expected
+                    .timestamp()
+                    .duration_since(host.observed.timestamp()),
+            )
+            .unwrap();
+            assert!(
+                host.advance(expected, host.observed_tick + elapsed)
+                    .unwrap()
+            );
+            assert!(host.next.is_none());
+        }
+
+        #[tokio::test]
+        async fn cron_handle_step_delivers_an_overdue_event_to_the_runner_contract() {
+            let now = ZonedDateTime::now();
+            let before = now.checked_sub(jiff::SignedDuration::from_secs(2)).unwrap();
+            let mut host = CronHost::new_at(
+                "* * * * * *",
+                before,
+                Instant::now() - Duration::from_secs(2),
+            )
+            .unwrap();
+            let target = Arc::new(Schedule("* * * * * *".into()));
+            let event = tokio::time::timeout(
+                Duration::from_secs(3),
+                <CronHost as TriggerHost<Schedule>>::handle_step(&mut host, &target),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(event, TriggerTransition::Next((), None)));
+            assert!(host.next.as_ref().unwrap().timestamp() > host.observed.timestamp());
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn cron_setup_uses_system_local_timezone() {
+            const FLAG: &str = "SD_TEST_CRON_LOCAL_ZONE";
+            if std::env::var_os(FLAG).is_some() {
+                let host = <CronHost as TriggerHost<Schedule>>::setup(Arc::new(Schedule(
+                    "0 0 9 * * *".into(),
+                )))
+                .await
+                .unwrap();
+                assert_eq!(host.observed.offset().seconds(), 8 * 60 * 60);
+                assert_eq!(host.next.as_ref().unwrap().hour(), 9);
+                assert_eq!(host.next.as_ref().unwrap().offset().seconds(), 8 * 60 * 60);
+                return;
+            }
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "core::triggers::tests::cron::cron_setup_uses_system_local_timezone",
+                    "--nocapture",
+                ])
+                .env("TZ", "CST-8")
+                .env(FLAG, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+
+        #[test]
+        fn cron_coalesces_missed_ticks_without_replaying_a_backlog() {
+            let start = zoned("2026-11-27T12:00:00+00:00[UTC]");
+            let tick = Instant::now();
+            let mut host = CronHost::new_at("0 * * * * *", start, tick).unwrap();
+            let resumed = zoned("2026-11-27T12:05:30+00:00[UTC]");
+            assert!(
+                host.advance(resumed.clone(), tick + Duration::from_secs(330))
+                    .unwrap()
+            );
+            assert!(
+                !host
+                    .advance(resumed, tick + Duration::from_secs(330))
+                    .unwrap()
+            );
+            assert_eq!(host.next.unwrap(), zoned("2026-11-27T12:06:00+00:00[UTC]"));
+        }
+
+        #[test]
+        fn cron_fixed_time_does_not_repeat_after_a_small_clock_rollback() {
+            let tick = Instant::now();
+            let mut host = CronHost::new_at(
+                "0 0 10 * * *",
+                zoned("2026-11-27T09:59:59+00:00[UTC]"),
+                tick,
+            )
+            .unwrap();
+            assert!(
+                host.advance(
+                    zoned("2026-11-27T10:00:00+00:00[UTC]"),
+                    tick + Duration::from_secs(1)
+                )
+                .unwrap()
+            );
+            assert!(
+                !host
+                    .advance(
+                        zoned("2026-11-27T09:55:00+00:00[UTC]"),
+                        tick + Duration::from_secs(2)
+                    )
+                    .unwrap()
+            );
+            assert!(
+                !host
+                    .advance(
+                        zoned("2026-11-27T10:00:00+00:00[UTC]"),
+                        tick + Duration::from_secs(302)
+                    )
+                    .unwrap()
+            );
+        }
+    }
 
     #[derive(Clone)]
     struct TestQueueTarget<P>

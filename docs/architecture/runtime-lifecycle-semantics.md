@@ -204,10 +204,21 @@ The shutdown drain boundary only covers dispatches that the runner has already a
 | :--- | :--- | :--- |
 | `TopicHost` / `Queue` | `tokio::sync::broadcast::Receiver` subscribed during `setup()` | In-flight dispatches are drained by the runner. Messages not yet received by this trigger generation remain only in the receiver's broadcast buffer while the generation is alive; when the generation exits, its receiver is dropped. Later generations create a new receiver and do not replay messages that were only buffered for the old receiver. Lagged messages are already best-effort and recorded as skipped by `TopicHost`. |
 | `SignalHost` / `Notify` | `TrackedNotify` backed by `tokio::sync::Notify` | Notifications are edge-style wakeups, not a durable queue. A notification already accepted by the runner becomes an in-flight dispatch and is drained; pending or concurrent notifications not accepted before shutdown are best-effort and may coalesce or be lost with the exiting generation. |
-| `CronHost` | shared `tokio-cron-scheduler` callback bridged through `Notify` | Cron ticks accepted by the runner become in-flight dispatches and are drained. Ticks that arrive after shutdown starts are not polled by the exiting generation; the scheduler may continue running process-wide, but the exiting generation's notify bridge is dropped, so missed ticks are not replayed. |
+| `CronHost` | host-owned Croner/Jiff schedule and Tokio timer | Accepted ticks become in-flight dispatches and are drained. Unaccepted ticks are best-effort; missed occurrences coalesce into at most one event while the generation is running. Shutdown cancels the host wait and drops its scheduling position. New generations start from the current local time and do not replay downtime. There is no process-wide scheduler or background cron job. |
 | `WatchHost` / `State` | generation-scoped provider dependency watch | The first watch dispatch in a generation is accepted and then the trigger idles for reload. Provider changes are level-triggered through the daemon's generation dependency watch path, so the next generation captures a fresh baseline rather than relying on queued tail events from the old generation. |
 
 Custom `TriggerHost` implementations should document whether unaccepted events are durable, best-effort, or externally retained. To obtain drain guarantees, the host must return `TriggerTransition::Next` or `Reload` before shutdown is observed; after that point the runner owns the in-flight dispatch and applies the bounded drain contract.
+
+`CronHost` stores its next occurrence and clock observations in the host, rather
+than inside an individual waiting future. The runner may cancel `handle_step`
+when an in-flight dispatch completes; polling again preserves that position.
+The timer rechecks system time at most one second apart so a distant monotonic
+deadline does not hide a wall-clock correction. Calendar calculations use the
+current system timezone and Croner's `NoWildcard` rule. Clock observations
+compare local civil time and absolute time with monotonic elapsed time to
+distinguish DST transitions, clock adjustments, and execution backpressure.
+Fixed jobs retain a suppression boundary during small rollbacks; corrections
+larger than three hours clear that boundary and rebase the pending occurrence.
 
 ## 7. Provider failure context
 

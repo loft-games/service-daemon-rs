@@ -21,6 +21,52 @@ static TRIGGER_DISPATCH_FATAL_PROVIDER_CALLED: AtomicBool = AtomicBool::new(fals
 static TOPIC_HOST_QUEUE_SMOKE_RECEIVED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_INFLIGHT_STARTED: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
 
+#[cfg(feature = "cron")]
+static CRON_STARTED: LazyLock<Arc<Notify>> = LazyLock::new(|| Arc::new(Notify::new()));
+
+#[cfg(feature = "cron")]
+#[derive(Clone)]
+#[provider("* * * * * *")]
+pub struct CronSmokeSchedule(pub String);
+
+#[cfg(feature = "cron")]
+#[trigger(Cron(CronSmokeSchedule), tags = ["__test_cron_host_shutdown__"])]
+async fn cron_host_shutdown_trigger() -> anyhow::Result<()> {
+    CRON_STARTED.notify_one();
+    service_daemon::wait_shutdown().await;
+    Ok(())
+}
+
+#[cfg(feature = "cron")]
+#[tokio::test]
+async fn cron_host_dispatches_through_the_runner_and_shuts_down() -> anyhow::Result<()> {
+    let daemon = ServiceDaemon::builder()
+        .with_registry(
+            Registry::builder()
+                .with_tag("__test_cron_host_shutdown__")
+                .build(),
+        )
+        .with_restart_policy(phase9_policy())
+        .build();
+    let cancel = daemon.cancel_token();
+    daemon.run().await;
+    let started = timeout(Duration::from_secs(5), CRON_STARTED.notified()).await;
+    cancel.cancel();
+    timeout(Duration::from_secs(5), daemon.wait()).await??;
+    started?;
+
+    let service = daemon
+        .diagnostics_snapshot()
+        .services
+        .into_iter()
+        .find(|service| service.service_name == "cron_host_shutdown_trigger")
+        .expect("cron trigger diagnostics should be recorded");
+    assert_eq!(service.aggregate.lifecycle.recoverable_error, 0);
+    assert_eq!(service.aggregate.lifecycle.panic, 0);
+    assert_eq!(service.aggregate.lifecycle.last_restart_decision, None);
+    Ok(())
+}
+
 #[provider(Notify)]
 pub struct RetryExhaustionSignal;
 

@@ -608,8 +608,9 @@ cargo tree -p service-daemon -e features --no-default-features --depth 1
 
 Current baseline notes:
 
-- Default features include `cron`, which enables `tokio-cron-scheduler`.
-- No-default-features removes `tokio-cron-scheduler` but still uses `tokio`
+- Default features include `cron`, which enables Croner with `std` and `jiff`,
+  with Croner's default features (including its Chrono backend) disabled.
+- No-default-features removes Croner but still uses `tokio`
   with `full` and `tracing`.
 - All-features adds `tracing-appender`, `serde_json`, `sha2`, and the pure-Rust `flate2`
   gzip backend through `file-logging`; `simulation` and `diagnostics` do not
@@ -622,6 +623,12 @@ Current baseline notes:
 Changing `default = ["cron"]` or minimizing `tokio = { features = ["full",
 "tracing"] }` changes public behavior and dependencies. Handle that as a
 separate compatibility review, not a release-validation cleanup.
+
+Cron migration validation additionally covers local-time setup, DST gaps and
+folds with `NoWildcard`, missed-tick coalescing, clock corrections on both sides
+of the three-hour boundary, and cancellation of the host wait. Inspect
+`cargo tree -p service-daemon --all-features` to verify the runtime no longer
+depends on `tokio-cron-scheduler`, Chrono, or `chrono-tz`.
 
 ## Dependency Policy Gate
 

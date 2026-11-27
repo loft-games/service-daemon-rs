@@ -4,7 +4,7 @@
 //! that can be added to any daemon without modifying existing services.
 //!
 //! ## Trigger types demonstrated
-//! - **Cron**: Fires on a cron schedule via `tokio-cron-scheduler`
+//! - **Cron**: Fires on a local-calendar cron schedule via Croner and Jiff
 //! - **Broadcast Queue (Queue)**: All subscribed handlers receive every message
 //! - **Signal (Event/Notify)**: Fire-and-forget notification
 //! - **Watch**: Fires when a shared state value changes
