@@ -16,6 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their local-time semantics. The optional cron scheduler still depends on
   Chrono transitively.
 
+### Fixed
+
+- **Daily archive boundaries**: Resolve skipped local midnights at the exact
+  time zone transition instead of scanning in whole minutes, avoiding delayed
+  archive eligibility for historical offset changes that include seconds.
+
 ## [0.1.0-alpha.6] - 2026-11-11
 
 ### Added

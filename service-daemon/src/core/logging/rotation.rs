@@ -4,7 +4,7 @@ use super::{
     file_config::{FileLogConfig, RotationPolicy},
 };
 use jiff::{
-    ZonedDateTime,
+    Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
 };
 use parking_lot::Mutex;
@@ -255,8 +255,9 @@ impl RotatingFileWriter {
             }
             policy => {
                 let current = ZonedDateTime::try_from(now).map_err(io::Error::other)?;
-                let initial =
-                    ZonedDateTime::try_from(self.state.started).map_err(io::Error::other)?;
+                let initial = Timestamp::try_from(self.state.started)
+                    .map_err(io::Error::other)?
+                    .to_zoned_datetime(current.time_zone().clone());
                 current.date() > initial.date()
                     || (policy == RotationPolicy::Hourly
                         && current.date() == initial.date()
@@ -854,6 +855,133 @@ mod tests {
         assert_eq!(writer.state.sequence, 1);
         drop(writer);
         fs::remove_dir_all(&config.directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calendar_rotation_respects_local_boundaries_and_clock_changes() {
+        const FLAG: &str = "SD_LOG_TEST_CALENDAR_ROTATION_CASE";
+        let cases = [
+            (
+                "UTC0",
+                RotationPolicy::Daily,
+                "2020-01-01T23:59:59Z",
+                "2020-01-02T00:00:00Z",
+                true,
+            ),
+            (
+                "UTC0",
+                RotationPolicy::Daily,
+                "2020-01-01T01:00:00Z",
+                "2020-01-01T23:59:59Z",
+                false,
+            ),
+            (
+                "CST-8",
+                RotationPolicy::Daily,
+                "2020-01-01T15:59:59Z",
+                "2020-01-01T16:00:00Z",
+                true,
+            ),
+            (
+                "UTC0",
+                RotationPolicy::Hourly,
+                "2020-01-01T10:59:59Z",
+                "2020-01-01T11:00:00Z",
+                true,
+            ),
+            (
+                "UTC0",
+                RotationPolicy::Hourly,
+                "2020-01-01T10:00:00Z",
+                "2020-01-01T10:59:59Z",
+                false,
+            ),
+            (
+                "UTC0",
+                RotationPolicy::Hourly,
+                "2020-01-02T10:00:00Z",
+                "2020-01-01T11:00:00Z",
+                false,
+            ),
+            (
+                "America/New_York",
+                RotationPolicy::Hourly,
+                "2020-03-08T01:59:59-05:00",
+                "2020-03-08T03:00:00-04:00",
+                true,
+            ),
+            (
+                "America/New_York",
+                RotationPolicy::Hourly,
+                "2020-11-01T01:10:00-04:00",
+                "2020-11-01T01:10:00-05:00",
+                false,
+            ),
+            (
+                "America/New_York",
+                RotationPolicy::Hourly,
+                "2020-11-01T01:10:00-04:00",
+                "2020-11-01T02:00:00-05:00",
+                true,
+            ),
+            (
+                "Pacific/Apia",
+                RotationPolicy::Daily,
+                "2011-12-29T23:59:59-10:00",
+                "2011-12-31T00:00:00+14:00",
+                true,
+            ),
+        ];
+        if let Ok(index) = std::env::var(FLAG) {
+            let (_, policy, start, next, should_rotate) = cases[index.parse::<usize>().unwrap()];
+            let start: SystemTime = start
+                .parse::<jiff::Timestamp>()
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let next: SystemTime = next.parse::<jiff::Timestamp>().unwrap().try_into().unwrap();
+            let mut config = config();
+            config.rotation = policy;
+            config.max_file_size = None;
+            let mut writer = RotatingFileWriter::new(
+                &config,
+                Arc::new(Mutex::new(None)),
+                Arc::new(AtomicUsize::new(0)),
+                start,
+            )
+            .unwrap();
+            writer.write_at(b"before\n", start).unwrap();
+            assert_eq!(writer.time_due(next).unwrap(), should_rotate);
+            writer.write_at(b"after\n", next).unwrap();
+            assert_eq!(writer.state.sequence, if should_rotate { 2 } else { 1 });
+            assert_eq!(
+                fs::read(Path::new(&config.directory).join("latest.log")).unwrap(),
+                if should_rotate {
+                    b"after\n".as_slice()
+                } else {
+                    b"before\nafter\n".as_slice()
+                }
+            );
+            drop(writer);
+            fs::remove_dir_all(&config.directory).unwrap();
+            return;
+        }
+        // Isolate system timezone caches and TZ from the parallel test runner.
+        for (index, (zone, ..)) in cases.iter().enumerate() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core::logging::rotation::tests::calendar_rotation_respects_local_boundaries_and_clock_changes", "--nocapture"])
+                .env("TZ", zone)
+                .env(FLAG, index.to_string())
+                .output().unwrap();
+            assert!(
+                output.status.success(),
+                "case {index} ({zone}):\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
     }
 
     #[cfg(windows)]

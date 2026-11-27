@@ -5,7 +5,7 @@ use super::{
 };
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use jiff::{
-    Span, ZonedDateTime,
+    ZonedDateTime,
     civil::{Date, DateTime},
     tz::{AmbiguousOffset, TimeZone},
 };
@@ -26,17 +26,19 @@ pub(super) const SCAN_INTERVAL: Duration = Duration::from_secs(60);
 fn local_day_end(day: Date) -> Option<SystemTime> {
     let midnight = day.tomorrow().ok()?.at(0, 0, 0, 0);
     let timezone = TimeZone::system();
-    // Preserve local-calendar boundaries: advance through midnight gaps and
-    // use the later instant for a repeated midnight, as the previous Local
-    // implementation did. Archive grace remains elapsed wall-clock time.
-    (0..=1440).find_map(|minutes| {
-        let datetime = midnight.checked_add(Span::new().minutes(minutes)).ok()?;
-        let ambiguous = timezone.to_ambiguous_timestamp(datetime);
-        if matches!(ambiguous.offset(), AmbiguousOffset::Gap { .. }) {
-            return None;
-        }
-        ambiguous.later().ok()?.try_into().ok()
-    })
+    let ambiguous = timezone.to_ambiguous_timestamp(midnight);
+    let end = if matches!(ambiguous.offset(), AmbiguousOffset::Gap { .. }) {
+        // The transition ends the gap, even when its offset change skips a
+        // whole date or includes seconds. Do not round it to a clock minute.
+        timezone
+            .following(ambiguous.earlier().ok()?)
+            .next()?
+            .timestamp()
+    } else {
+        // Preserve the later instant when the next midnight occurs twice.
+        ambiguous.later().ok()?
+    };
+    end.try_into().ok()
 }
 
 pub(super) fn rotated_log_name(prefix: &str, period: &str, sequence: Option<u32>) -> String {

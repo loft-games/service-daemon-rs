@@ -1033,6 +1033,7 @@ fn local_day_end_preserves_midnight_gaps_folds_and_skipped_days() {
         ("America/Sao_Paulo", "2018-11-03", "2018-11-04T03:00:00Z"),
         ("America/Havana", "2020-10-31", "2020-11-01T05:00:00Z"),
         ("Pacific/Apia", "2011-12-29", "2011-12-30T10:00:00Z"),
+        ("Africa/Monrovia", "1972-01-06", "1972-01-07T00:44:30Z"),
     ];
     if let Ok(index) = std::env::var(FLAG) {
         let (_, day, expected) = cases[index.parse::<usize>().unwrap()];

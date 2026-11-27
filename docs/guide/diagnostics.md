@@ -132,6 +132,9 @@ saved deadline. File size is read once on open, then counted as bytes are writte
 Dates use the container OS timezone. A fragment belongs to the date on which it
 started, even if it contains records from after midnight. JSON timestamps stay
 in UTC. `Daily` and `Hourly` rotation also use local calendar boundaries.
+The daily archive delay starts at the next local midnight. If that midnight is
+skipped, it starts at the exact time zone transition to the next valid local
+time; if midnight occurs twice, it starts at the later occurrence.
 
 Daily and monthly archives are decompressed and recompressed at their configured
 levels. Monthly output is split into independent gzip files targeting 1GiB
