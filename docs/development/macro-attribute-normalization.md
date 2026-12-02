@@ -11,6 +11,7 @@ The public macro forms remain the source of truth:
 #[trigger(TT::Queue(JobQueue), priority = 60)]
 #[provider(8080, env = "PORT")]
 #[provider(default = 8080, env = "PORT")]
+#[provider(default = 8080, secret = "app_port", env = "PORT")]
 #[provider(Queue(String), capacity = 128)]
 #[provider(template = Queue(String), capacity = 128)]
 #[provider(Listen("127.0.0.1:8080"), eager = true)]
@@ -77,6 +78,7 @@ Good fits:
 - `scheduling = HighPriority`
 - `tags = ["infra"]`
 - `env = "PORT"`
+- `secret = "app_port"`
 - `capacity = 128`
 - `eager = true`
 
@@ -96,6 +98,7 @@ Use small canonical models before codegen consumes parsed attributes:
   - `BuiltinTemplate`
 - `ProviderNamedAttrs` for provider named tails:
   - `env`
+  - `secret`
   - `capacity`
   - `eager`
 

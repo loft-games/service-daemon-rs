@@ -17,7 +17,7 @@ There are four ways to define a Provider. Choose based on your use case:
 
 ---
 
-### Environment-backed values
+### Values from environment variables and secret files
 
 For value providers such as `#[provider(true, env = "VERIFY_SSL")]`,
 environment conversion follows the field's underlying type:
@@ -34,8 +34,23 @@ environment conversion follows the field's underlying type:
 
 Thus `" OFF "` means `false`, and `"   "` uses the default for a bool. For a
 `String`, `""` uses the default but `"   "` remains three spaces. Type aliases
-follow their underlying type. These rules apply to value/env providers, not
-socket/address template providers or custom provider functions.
+follow their underlying type. Socket and address templates apply their own
+validation to the selected value.
+
+```rust,ignore
+#[derive(Clone)]
+#[provider(8080, secret = "app_port", env = "PORT")]
+pub struct Port(pub u16);
+```
+
+The provider reads `/run/secrets/app_port` first. If the file is missing, it
+tries `PORT` and then the declared default. Both `secret` and `env` accept a
+string literal or a path to a `const` or `static` of type `&'static str`.
+`secret` takes a file name. The file is read as UTF-8, and the selected value
+passes through the same conversion rules as an environment value. An empty or
+invalid secret value follows those rules without consulting the environment.
+Other file errors, including invalid UTF-8, fail initialization. If you omit
+the default, a value from the secret file or environment is required.
 
 ## 2. Prefer `#[provider] async fn` for custom resources
 

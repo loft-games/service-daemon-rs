@@ -8,7 +8,10 @@ use syn::ItemStruct;
 use syn::parse::Parser;
 use syn::spanned::Spanned;
 
-use super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
+use super::impls::{
+    HelperStyle, ProvidedImplConfig, generate_provided_impl, generate_secret_read,
+    generate_value_override,
+};
 use super::parser::{ListenArg, ProviderArgs, ProviderHead, StringTemplateArg, TemplateArg};
 use super::templates::{
     generate_broadcast_queue_template, generate_listen_template,
@@ -102,6 +105,9 @@ fn try_generate_template(
             if provider_args.named.env.is_some() {
                 emit_unused_provider_template_arg_warning!(name, "Notify/Event", "env");
             }
+            if provider_args.named.secret.is_some() {
+                emit_unused_provider_template_arg_warning!(name, "Notify/Event", "secret");
+            }
             if provider_args.named.capacity.is_some() {
                 emit_unused_provider_template_arg_warning!(name, "Notify/Event", "capacity");
             }
@@ -136,6 +142,9 @@ fn try_generate_template(
             if provider_args.named.env.is_some() {
                 emit_unused_provider_template_arg_warning!(name, "Queue", "env");
             }
+            if provider_args.named.secret.is_some() {
+                emit_unused_provider_template_arg_warning!(name, "Queue", "secret");
+            }
             Some(generate_broadcast_queue_template(
                 struct_name,
                 vis,
@@ -161,8 +170,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &bind_addr.0,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // UnixListen template (Unix domain socket listener with FD cloning)
@@ -181,8 +189,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &bind_path,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // UnixConnect template (Unix domain socket client; dials on connect()).
@@ -201,8 +208,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &connect_path,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // Windows named pipe listener template
@@ -217,7 +223,7 @@ fn try_generate_template(
                 return Err(syn::Error::new_spanned(
                     name,
                     "NamedPipeListen template does not support `capacity`; \
-                     Windows named pipe providers only accept pipe name, `env`, and `eager`",
+                     Windows named pipe providers only accept pipe name, `env`, `secret`, and `eager`",
                 ));
             }
             Some(generate_named_pipe_listen_template(
@@ -225,8 +231,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &pipe_name,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // Windows named pipe client template
@@ -241,7 +246,7 @@ fn try_generate_template(
                 return Err(syn::Error::new_spanned(
                     name,
                     "NamedPipeConnect template does not support `capacity`; \
-                     Windows named pipe providers only accept pipe name, `env`, and `eager`",
+                     Windows named pipe providers only accept pipe name, `env`, `secret`, and `eager`",
                 ));
             }
             Some(generate_named_pipe_connect_template(
@@ -249,8 +254,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &pipe_name,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // Cross-platform local IPC listener template
@@ -266,7 +270,7 @@ fn try_generate_template(
                 return Err(syn::Error::new_spanned(
                     name,
                     "LocalIpcListen template does not support `capacity`; \
-                     local IPC providers only accept logical name, `env`, and `eager`",
+                     local IPC providers only accept logical name, `env`, `secret`, and `eager`",
                 ));
             }
             Some(generate_local_ipc_listen_template(
@@ -274,8 +278,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &logical_name,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         // Cross-platform local IPC client template
@@ -291,7 +294,7 @@ fn try_generate_template(
                 return Err(syn::Error::new_spanned(
                     name,
                     "LocalIpcConnect template does not support `capacity`; \
-                     local IPC providers only accept logical name, `env`, and `eager`",
+                     local IPC providers only accept logical name, `env`, `secret`, and `eager`",
                 ));
             }
             Some(generate_local_ipc_connect_template(
@@ -299,8 +302,7 @@ fn try_generate_template(
                 vis,
                 attrs,
                 &logical_name,
-                provider_args.named.env.as_ref(),
-                provider_args.named.eager,
+                &provider_args.named,
             ))
         }
         _ => {
@@ -376,6 +378,12 @@ pub fn generate_struct_provider(item: ItemStruct, args: ProviderArgs) -> syn::Re
 
     // Analyze tuple struct properties
     let tuple_info = TupleStructInfo::from_fields(fields);
+    if args.named.secret.is_some() && tuple_info.is_none() {
+        return Err(syn::Error::new(
+            struct_name.span(),
+            "`secret` requires a single-field tuple struct or an endpoint template",
+        ));
+    }
 
     // Generate extra traits ONLY for single-element tuple structs
     let extra_traits = generate_extra_traits(&tuple_info, struct_name);
@@ -513,22 +521,13 @@ fn generate_extra_traits(
     }
 }
 
-fn required_env_value_provider<'a>(
-    tuple_info: &'a Option<TupleStructInfo>,
-    provider_args: &'a ProviderArgs,
-) -> Option<(&'a StringTemplateArg, &'a syn::Type)> {
-    let info = tuple_info.as_ref()?;
-    match &provider_args.head {
+fn requires_value_source(provider_args: &ProviderArgs) -> bool {
+    matches!(
+        provider_args.head,
         ProviderHead::DefaultExpr {
-            default_value: None,
-        } => {}
-        _ => return None,
-    }
-    provider_args
-        .named
-        .env
-        .as_ref()
-        .map(|env| (env, &info.inner_type))
+            default_value: None
+        }
+    ) && (provider_args.named.env.is_some() || provider_args.named.secret.is_some())
 }
 
 fn struct_provider_helper_style(
@@ -536,7 +535,7 @@ fn struct_provider_helper_style(
     tuple_info: &Option<TupleStructInfo>,
     provider_args: &ProviderArgs,
 ) -> HelperStyle {
-    if required_env_value_provider(tuple_info, provider_args).is_some() {
+    if tuple_info.is_some() && requires_value_source(provider_args) {
         return HelperStyle::Fallible;
     }
 
@@ -567,9 +566,6 @@ fn generate_default_impl(
         ProviderHead::DefaultExpr { default_value } => default_value.as_ref(),
         _ => None,
     };
-    // Read env from the shared field.
-    let env_opt = provider_args.named.env.as_ref();
-
     // Capacity on Value providers is semantically invalid - emit error.
     let capacity_error = if provider_args.named.capacity.is_some() {
         compile_error_at(
@@ -580,7 +576,7 @@ fn generate_default_impl(
         quote! {}
     };
 
-    if required_env_value_provider(tuple_info, provider_args).is_some() {
+    if requires_value_source(provider_args) {
         return capacity_error;
     }
 
@@ -599,30 +595,40 @@ fn generate_default_impl(
         quote! { #expr }
     };
 
-    // Build the default expression
-    let default_body = if let Some(env_arg) = env_opt {
-        // Use env var with fallback to default
-        let env_expr = env_arg.to_static_str_expr();
-
-        let Some(default_val) = default_expr_opt else {
-            return quote! {};
-        };
-        let default_tokens = expand_value(default_val);
-
+    let Some(default_val) = default_expr_opt else {
+        return capacity_error;
+    };
+    let default_tokens = expand_value(default_val);
+    let default_body = if let Some(value) =
+        generate_value_override(&provider_args.named, quote! { |error| error.to_string() })
+    {
         let parse_value = generate_env_value_parse(&info.inner_type);
         quote! {
-            std::env::var(#env_expr)
-                .ok()
+            #value
                 .and_then(|raw_value| #parse_value.and_then(std::result::Result::ok))
                 .unwrap_or_else(|| #default_tokens)
         }
-    } else if let Some(default_val) = default_expr_opt {
-        let default_tokens = expand_value(default_val);
-        quote! { #default_tokens }
     } else {
-        // No default specified, skip Default impl
-        return capacity_error;
+        default_tokens
     };
+
+    if provider_args.named.secret.is_some() {
+        return quote! {
+            #capacity_error
+
+            impl #struct_name {
+                fn __service_daemon_try_default() -> std::result::Result<Self, std::string::String> {
+                    Ok(Self(#default_body))
+                }
+            }
+
+            impl Default for #struct_name {
+                fn default() -> Self {
+                    Self::__service_daemon_try_default().unwrap_or_else(|error| panic!("{error}"))
+                }
+            }
+        };
+    }
 
     quote! {
         #capacity_error
@@ -726,6 +732,48 @@ fn generate_required_env_constructor(
     }
 }
 
+fn generate_required_secret_constructor(
+    struct_name: &syn::Ident,
+    secret: &StringTemplateArg,
+    env: Option<&StringTemplateArg>,
+    inner_type: &syn::Type,
+    managed_errors: bool,
+) -> proc_macro2::TokenStream {
+    let read = generate_secret_read(secret);
+    let name = secret.to_static_str_expr();
+    let provider = struct_name.to_string();
+    let fatal_ident = syn::Ident::new("secret_failure", proc_macro2::Span::mixed_site());
+    let fatal = if managed_errors {
+        quote! { service_daemon::ProviderError::Fatal }
+    } else {
+        quote! { |message| service_daemon::__private::ProviderInitFailure::fatal(
+            #provider,
+            message,
+            service_daemon::__private::ProviderInitSourceKind::UserProviderFatal,
+        ) }
+    };
+    let fallback = match env {
+        Some(env) => {
+            generate_required_env_constructor(struct_name, env, inner_type, managed_errors)
+        }
+        None => quote! {
+            Err(#fatal_ident(format!("Required secret '{}' is missing for provider '{}'", #name, #provider)))
+        },
+    };
+    let parse_value = generate_env_value_parse(inner_type);
+    quote! {
+        let #fatal_ident = #fatal;
+        if let Some(raw_value) = #read.map_err(|error| #fatal_ident(error.to_string()))? {
+            let value = #parse_value
+                .ok_or_else(|| #fatal_ident(format!("Required secret '{}' is empty for provider '{}'", #name, #provider)))?
+                .map_err(|_| #fatal_ident(format!("Secret '{}' for provider '{}' cannot be parsed", #name, #provider)))?;
+            Ok(std::sync::Arc::new(#struct_name(value)))
+        } else {
+            #fallback
+        }
+    }
+}
+
 /// Generates the constructor for the struct provider.
 ///
 /// Supports automatic injection for:
@@ -742,8 +790,42 @@ fn generate_constructor(
     provider_args: &ProviderArgs,
     managed_errors: bool,
 ) -> proc_macro2::TokenStream {
-    if let Some((env_lit, inner_type)) = required_env_value_provider(tuple_info, provider_args) {
-        return generate_required_env_constructor(struct_name, env_lit, inner_type, managed_errors);
+    if let Some(info) = tuple_info {
+        let named = &provider_args.named;
+        if requires_value_source(provider_args) {
+            if let Some(secret) = &named.secret {
+                return generate_required_secret_constructor(
+                    struct_name,
+                    secret,
+                    named.env.as_ref(),
+                    &info.inner_type,
+                    managed_errors,
+                );
+            }
+            if let Some(env) = &named.env {
+                return generate_required_env_constructor(
+                    struct_name,
+                    env,
+                    &info.inner_type,
+                    managed_errors,
+                );
+            }
+        }
+        if named.secret.is_some() {
+            let map_error = if managed_errors {
+                quote! { .map_err(service_daemon::ProviderError::Fatal) }
+            } else {
+                let provider = struct_name.to_string();
+                quote! {
+                    .map_err(|message| service_daemon::__private::ProviderInitFailure::fatal(
+                        #provider,
+                        message,
+                        service_daemon::__private::ProviderInitSourceKind::SystemIoFatal,
+                    ))
+                }
+            };
+            return quote! { #struct_name::__service_daemon_try_default().map(std::sync::Arc::new) #map_error };
+        }
     }
 
     match fields {

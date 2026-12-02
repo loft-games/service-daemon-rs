@@ -1,6 +1,34 @@
 //! Shared provider capability impl generation.
 
+use super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use quote::{format_ident, quote, quote_spanned};
+
+pub(super) fn generate_secret_read(secret: &StringTemplateArg) -> proc_macro2::TokenStream {
+    let name = secret.to_static_str_expr();
+    quote! { service_daemon::__private::read_provider_secret(#name) }
+}
+
+/// Resolve the raw value before applying the provider's conversion rules.
+pub(super) fn generate_value_override(
+    named: &ProviderNamedAttrs,
+    secret_error: proc_macro2::TokenStream,
+) -> Option<proc_macro2::TokenStream> {
+    let env = named.env.as_ref().map(|env| {
+        let name = env.to_static_str_expr();
+        quote! { std::env::var(#name).ok() }
+    });
+    match &named.secret {
+        Some(secret) => {
+            let read = generate_secret_read(secret);
+            let secret = quote! { #read.map_err(#secret_error)? };
+            Some(match env {
+                Some(env) => quote! { #secret.or_else(|| #env) },
+                None => secret,
+            })
+        }
+        None => env,
+    }
+}
 
 /// Return shape for generated provider helpers.
 #[derive(Clone, Copy)]

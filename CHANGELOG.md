@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Provider Secret Files**: Value providers and network endpoint templates
+  accept `secret = "NAME"`. They read `/run/secrets/NAME` before trying the
+  configured environment variable and default. Only a missing file permits
+  fallback to the environment.
+
 ### Changed
 
 - **Timestamp Types (breaking)**: Replaced direct Chrono usage with Jiff.

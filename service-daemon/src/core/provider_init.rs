@@ -22,6 +22,28 @@ use tracing::{debug, error, info, warn};
 const PROVIDER_INIT_RECENT_ERROR_LIMIT: usize = 4;
 
 #[doc(hidden)]
+pub fn read_provider_secret(name: &str) -> std::io::Result<Option<String>> {
+    use std::io::{Error, ErrorKind};
+
+    if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\', ':', '\0']) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "provider secret must be a file name under /run/secrets",
+        ));
+    }
+
+    let path = std::path::Path::new("/run/secrets").join(name);
+    match std::fs::read_to_string(path) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::new(
+            error.kind(),
+            format!("cannot read provider secret {name:?}: {error}"),
+        )),
+    }
+}
+
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderInitBoundaryKind {
     SnapshotResolve,

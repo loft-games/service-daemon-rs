@@ -19,7 +19,7 @@ pub struct DbUrl(pub String);
 
 The macro generates a `Default` impl from the value. Inject as `Arc<Port>`.
 
-### Env-backed value
+### Values from environment variables and secret files
 
 ```rust
 // String field: env var used directly.
@@ -34,6 +34,21 @@ pub struct Port(pub i32);
 #[provider(env = "API_KEY")]
 pub struct ApiKey(pub String);
 ```
+
+```rust
+use service_daemon::provider;
+
+#[derive(Clone)]
+#[provider(8080, secret = "app_port", env = "PORT")]
+pub struct Port(pub u16);
+```
+
+The provider reads `/run/secrets/app_port` as UTF-8. If the file is missing, it
+tries `PORT` and then the declared default. Other file read errors fail
+initialization. `secret` takes a file name as a string literal or a path to a
+`const` or `static` of type `&'static str`. Value providers apply the same type
+conversion rules to either source. If you omit the default, configuration is
+required.
 
 ### Template providers
 
@@ -92,16 +107,18 @@ Template syntax and initialization rules:
   bind all IPv4 interfaces. Use `Listen("127.0.0.1:8080")` for local-only access
   or a full IPv6/hostname address when needed. `Listen` accepts integer or string
   literals, not const paths. Ports are `0..=65535` (`0` allocates a free port).
-  Trimmed env values accept the same port/address forms; invalid or empty env
-  values fail rather than falling back. Missing/non-Unicode env uses the default.
+  Trimmed overrides accept the same port and address forms. Invalid or empty
+  overrides fail initialization.
 - `UnixListen`/`UnixConnect`/`NamedPipeListen`/`NamedPipeConnect` take
   a string literal or a path to a `const/static &'static str` address/path.
   `LocalIpcListen`/`LocalIpcConnect` take a string literal or `const/static
   &'static str` logical name containing only ASCII letters, digits, `.`, `_`, and
   `-`; `Queue`/`BQueue` take a **type**.
+- Network endpoint templates accept `secret` and use the same source order as
+  value providers before applying their template-specific validation.
 - Dynamic string expressions such as `format!(...)` or function calls are outside
-  the public contract for template paths and env names.
-- Named attributes (`env`, `capacity`, `eager`) go **outside** the template
+  the public contract for template paths, env names, and secret names.
+- Named attributes (`env`, `secret`, `capacity`, `eager`) go **outside** the template
   parentheses: `#[provider(Listen("addr"), env = "VAR")]`, never
   `#[provider(Listen("addr", env = "VAR"))]` (that is a compile error).
 

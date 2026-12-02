@@ -203,7 +203,16 @@ pub fn provider_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let expanded = match parsed_item {
         Item::Struct(item_struct) => generate_struct_provider(item_struct, args),
-        Item::Fn(item_fn) => generate_async_fn_provider(item_fn, args.named.eager),
+        Item::Fn(item_fn) => {
+            if let Some(secret) = args.named.secret {
+                Err(syn::Error::new_spanned(
+                    secret,
+                    "`secret` requires a single-field tuple struct or an endpoint template",
+                ))
+            } else {
+                generate_async_fn_provider(item_fn, args.named.eager)
+            }
+        }
         other => Err(provider_help_note_error(
             other,
             "#[provider] can only be applied to struct or function items",

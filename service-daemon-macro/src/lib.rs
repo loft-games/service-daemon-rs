@@ -93,10 +93,24 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// #[provider(8080, env = "PORT")]
 /// pub struct Port(pub i32);
 ///
-/// // Env-only (no default - panics if env var is missing)
+/// // Env-only (initialization fails if the env var is missing)
 /// #[provider(env = "API_KEY")]
 /// pub struct ApiKey(pub String);
 /// ```
+///
+/// # Example with a secret file
+/// ```rust,ignore
+/// use service_daemon::provider;
+///
+/// // Read /run/secrets/db_host, then try DATABASE_HOST, then use the default.
+/// #[derive(Clone)]
+/// #[provider("localhost", secret = "db_host", env = "DATABASE_HOST")]
+/// pub struct DatabaseHost(pub String);
+/// ```
+///
+/// `secret` accepts a file name as a string literal or a path to a
+/// `const`/`static` string. The file is read as UTF-8 during initialization.
+/// A missing file permits fallback. Other read errors fail initialization.
 ///
 /// # Example with template
 /// ```rust,ignore

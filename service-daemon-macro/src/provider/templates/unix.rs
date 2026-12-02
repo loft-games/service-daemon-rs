@@ -4,32 +4,13 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::StringTemplateArg;
+use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
+use super::endpoint_expr;
 
 // ---------------------------------------------------------------------------
 // Shared helpers for path-based templates (UnixListen / UnixConnect)
 // ---------------------------------------------------------------------------
-
-/// Builds the runtime address resolution expression shared by the Unix-socket
-/// templates: env-var override wins, literal default is the fallback.
-//
-// Unix listen/connect templates share this path resolution. TCP listen keeps
-// its own address resolution so this split does not alter TCP expansion.
-fn unix_path_addr_expr(
-    addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-) -> proc_macro2::TokenStream {
-    let fallback = addr.to_owned_expr();
-    if let Some(env_arg) = env {
-        let env_expr = env_arg.to_static_str_expr();
-        quote! {
-            std::env::var(#env_expr).unwrap_or_else(|_| #fallback)
-        }
-    } else {
-        fallback
-    }
-}
 
 /// Emits a `#[cfg(not(unix))] compile_error!(...)` guard for Unix-only
 /// templates so non-Unix builds get a single targeted diagnostic instead of a
@@ -71,8 +52,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -81,7 +61,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    let addr_expr = unix_path_addr_expr(addr, env);
+    let addr_expr = endpoint_expr(named, addr.to_owned_expr());
     let compile_error_guard = unix_only_compile_error_guard("UnixListen");
 
     let type_tokens = quote! { #struct_name };
@@ -204,7 +184,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         item_attrs: &[],
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -318,8 +298,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -328,7 +307,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
         quote! { #[derive(Clone)] }
     };
 
-    let addr_expr = unix_path_addr_expr(addr, env);
+    let addr_expr = endpoint_expr(named, addr.to_owned_expr());
     let compile_error_guard = unix_only_compile_error_guard("UnixConnect");
 
     let type_tokens = quote! { #struct_name };
@@ -357,7 +336,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
         item_attrs: &[],
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,

@@ -46,6 +46,7 @@ The supported provider attribute forms are:
 #[provider]
 #[provider("fallback")]
 #[provider("fallback", env = "CONFIG_ENV")]
+#[provider("fallback", secret = "config_value", env = "CONFIG_ENV")]
 #[provider(Notify)]
 #[provider(Queue(String), capacity = 128)]
 #[provider(Listen(8080), env = "BIND_ADDR", eager = true)]
@@ -62,12 +63,13 @@ Shared attributes are parsed once and rejected at compile time if duplicated:
 | Attribute | Accepted on | Rule |
 | :--- | :--- | :--- |
 | `env = "NAME"` or `env = CONST_PATH` | value providers and provider templates | The environment variable overrides the fallback when present. The argument must be a string literal or a path to a `const`/`static &'static str`. |
+| `secret = "NAME"` or `secret = CONST_PATH` | value providers and endpoint templates | Read the UTF-8 file `/run/secrets/NAME` before checking `env`. The argument must be a file name supplied as a string literal or a path to a `const`/`static &'static str`. A missing file permits fallback. Other read errors fail initialization. |
 | `capacity = N` | `Queue(...)` only | `N` must be greater than zero; value providers reject `capacity`. |
 | `eager = true` / `eager = false` | all provider forms | The value must be a boolean literal, not an identifier or expression. |
 
 `Listen` uses a dedicated `ListenArg` parser for integer ports and string
 literals. Numeric literals are checked against `u16` at compile time. Generated
-`try_new()` selects the environment override or default, trims the string, and
+`try_new()` selects the secret, environment override, or default, trims the string, and
 normalizes nonempty ASCII-digit input to `0.0.0.0:<port>` after runtime range
 validation. Other strings go to the existing TCP bind path. Empty and invalid
 overrides remain initialization failures; the value-provider empty fallback
@@ -78,7 +80,7 @@ contract does not apply here.
 `const`/`static &'static str` for their endpoint argument. The macro rejects
 dynamic endpoint expressions such as function calls and `format!(...)`.
 
-Unsupported attributes keep the stable parser diagnostic that lists the supported shared attributes: `env`, `capacity`, and `eager`. Named pipe templates intentionally reject first-version tuning attributes such as pipe mode, buffer sizing, ACL/security descriptors, max instances, QoS, or raw security attributes.
+The parser diagnostic for unknown attributes lists `env`, `secret`, `capacity`, and `eager` as the shared attributes. Named pipe templates intentionally reject first-version tuning attributes such as pipe mode, buffer sizing, ACL/security descriptors, max instances, QoS, or raw security attributes.
 
 Function providers opt into framework fallibility only with `Result<T, ProviderError>` or an equivalent path ending in `ProviderError`. The error type must resolve to `service_daemon::ProviderError`: either directly, through an imported `ProviderError`, or through a type alias named `ProviderError`. Same-named custom types fail type checking at the provider return.
 
@@ -156,7 +158,7 @@ Provider helper signatures are part of the macro public contract and depend on d
 | Infallible function provider with no DI dependency | Direct `Arc<T>` / lock wrappers | User panics are caught at the provider-init boundary and re-raised through the same direct-helper diagnostic. |
 | `Notify` / `Queue` templates | Direct `Arc<T>` / lock wrappers | Framework-owned templates are infallible after macro validation. Queue capacity is a compile-time diagnostic. |
 | Provider with DI dependencies | `Result<Arc<T>, ProviderInitError>` | Dependency resolution can fail, so the helper is fallible. |
-| Required `env` provider | `Result<Arc<T>, ProviderInitError>` | Missing or malformed environment input is provider-init failure. |
+| Required `env` or `secret` provider | `Result<Arc<T>, ProviderInitError>` | Missing or malformed configuration fails initialization. |
 | `Listen` / `UnixListen` templates | `Result<Arc<T>, ProviderInitError>` | Binding, stale-socket probing, and filesystem/socket errors are provider-init failures. |
 | `UnixConnect` template | `Result<Arc<T>, ProviderInitError>` | Path resolution is a provider-init concern. Runtime connection errors are returned by `connect().await?`. |
 | `NamedPipeListen` / `NamedPipeConnect` templates | `Result<Arc<T>, ProviderInitError>` | Windows named pipe listener setup errors and connector configuration errors are provider-init failures. Runtime connector I/O errors are returned by `connect().await?`. |

@@ -4,8 +4,9 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::StringTemplateArg;
+use super::super::parser::ProviderNamedAttrs;
 use super::context::has_clone_derive;
+use super::endpoint_expr;
 
 /// Generates a Listen (TCP Listener) provider with kernel-level FD cloning.
 ///
@@ -31,8 +32,7 @@ pub(in crate::provider) fn generate_listen_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     addr: &syn::LitStr,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
 
@@ -44,17 +44,7 @@ pub(in crate::provider) fn generate_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    // Build the address resolution expression:
-    // - With env: try env var first, fall back to the literal default
-    // - Without env: use the literal default directly
-    let addr_expr = if let Some(env_arg) = env {
-        let env_expr = env_arg.to_static_str_expr();
-        quote! {
-            std::env::var(#env_expr).unwrap_or_else(|_| #addr.to_owned())
-        }
-    } else {
-        quote! { #addr.to_owned() }
-    };
+    let addr_expr = endpoint_expr(named, quote! { #addr.to_owned() });
 
     let type_tokens = quote! { #struct_name };
     let framework_init_fn = quote! {
@@ -77,7 +67,7 @@ pub(in crate::provider) fn generate_listen_template(
         item_attrs: &[],
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,

@@ -10,6 +10,24 @@
 //!
 //! Templates share common initialization logic via [`context::TemplateContext`].
 
+use quote::quote;
+
+use super::impls::generate_value_override;
+use super::parser::ProviderNamedAttrs;
+
+fn endpoint_expr(
+    named: &ProviderNamedAttrs,
+    fallback: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    match generate_value_override(
+        named,
+        quote! { |error| service_daemon::ProviderError::Fatal(error.to_string()) },
+    ) {
+        Some(value) => quote! { #value.unwrap_or_else(|| #fallback) },
+        None => fallback,
+    }
+}
+
 mod context;
 mod listen;
 mod local_ipc;

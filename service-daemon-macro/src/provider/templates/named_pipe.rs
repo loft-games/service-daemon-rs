@@ -4,25 +4,11 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::StringTemplateArg;
+use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
+use super::endpoint_expr;
 
 const ERROR_PIPE_BUSY: i32 = 231;
-
-fn pipe_name_expr(
-    addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-) -> proc_macro2::TokenStream {
-    let fallback = addr.to_owned_expr();
-    if let Some(env_arg) = env {
-        let env_expr = env_arg.to_static_str_expr();
-        quote! {
-            std::env::var(#env_expr).unwrap_or_else(|_| #fallback)
-        }
-    } else {
-        fallback
-    }
-}
 
 fn windows_only_compile_error_guard(template_name: &str) -> proc_macro2::TokenStream {
     let message = windows_only_compile_error_message(template_name);
@@ -49,8 +35,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -59,7 +44,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    let name_expr = pipe_name_expr(addr, env);
+    let name_expr = endpoint_expr(named, addr.to_owned_expr());
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeListen");
     let state_name = format_ident!("__{}NamedPipeListenState", struct_name);
 
@@ -87,7 +72,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         item_attrs: &windows_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -374,8 +359,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     addr: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -384,7 +368,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         quote! { #[derive(Clone)] }
     };
 
-    let name_expr = pipe_name_expr(addr, env);
+    let name_expr = endpoint_expr(named, addr.to_owned_expr());
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeConnect");
 
     let type_tokens = quote! { #struct_name };
@@ -411,7 +395,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         item_attrs: &windows_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -532,7 +516,7 @@ mod tests {
             proc_macro2::Span::call_site(),
         ));
 
-        let expr = pipe_name_expr(&addr, None).to_string();
+        let expr = endpoint_expr(&ProviderNamedAttrs::default(), addr.to_owned_expr()).to_string();
 
         assert_eq!(expr, r#"("\\\\.\\pipe\\default") . to_owned ()"#);
     }
@@ -548,7 +532,14 @@ mod tests {
             proc_macro2::Span::call_site(),
         ));
 
-        let expr = pipe_name_expr(&addr, Some(&env)).to_string();
+        let expr = endpoint_expr(
+            &ProviderNamedAttrs {
+                env: Some(env),
+                ..Default::default()
+            },
+            addr.to_owned_expr(),
+        )
+        .to_string();
 
         assert!(expr.contains(r#"std :: env :: var ("PIPE_NAME")"#));
         assert!(expr.contains(r#"unwrap_or_else"#));

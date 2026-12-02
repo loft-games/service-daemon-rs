@@ -143,8 +143,10 @@ same feature names, or rely only on the macro-test example (which enables HP).
 
 ## 4. Where macro behavior is documented
 
-Value/env conversion belongs in `provider/struct_gen.rs`, shared by default and
-required-env constructors (including raw managed errors). Keep underlying-type
+Value conversion belongs in `provider/struct_gen.rs`, shared by default and
+required-value constructors (including raw managed errors). Select a raw value
+before conversion, in the order secret file, environment, then default. Only
+a missing secret file permits checking the environment. Keep underlying-type
 handling alias-safe: preserve String whitespace, trim non-strings, distinguish
 empty/missing from parse failures, and apply the documented bool false-token
 rule. Run `cargo test -p service-daemon-macro env_tests` and
@@ -154,7 +156,7 @@ RwLock, and Mutex paths. Do not apply these value rules to socket templates.
 
 TCP `Listen` has its own port/address contract: `ListenArg` in `provider/parser.rs`
 accepts integer ports and string literals; `provider/templates/listen.rs`
-normalizes trimmed port-only defaults/env values to `0.0.0.0:<port>` and preserves
+normalizes trimmed port-only defaults and overrides to `0.0.0.0:<port>` and preserves
 full addresses. Keep invalid/empty overrides fatal, not default fallback.
 Validate with `listen_port_arguments` macro unit tests, `provider_macro_cases`
 compile tests, and `listen_port_contract_tests` runtime integration tests.

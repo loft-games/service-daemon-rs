@@ -84,7 +84,7 @@ pub mod __private {
         ProviderInitSourceKind, ProviderRuntimePhase, catch_init_panic, init_fallible,
         init_fallible_with_source, init_provider_candidate, init_provider_candidate_with_source,
         provider_init_boundary, provider_init_failure_boundary, provider_init_failure_into_error,
-        with_provider_runtime_phase,
+        read_provider_secret, with_provider_runtime_phase,
     };
     pub use crate::core::provider_scope::{
         missing_prepared_provider_error, provider_dependency_watch, ready_provider_mutex,

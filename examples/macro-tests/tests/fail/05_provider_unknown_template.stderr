@@ -1,4 +1,4 @@
-error: Unknown provider attribute 'bogus'. Supported: env, capacity, eager
+error: Unknown provider attribute 'bogus'. Supported: env, secret, capacity, eager
  --> tests/fail/05_provider_unknown_template.rs:5:18
   |
 5 | #[provider(8080, bogus = "bad")]

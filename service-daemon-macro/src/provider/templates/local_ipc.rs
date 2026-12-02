@@ -4,25 +4,11 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::StringTemplateArg;
+use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
+use super::endpoint_expr;
 
 const ERROR_PIPE_BUSY: i32 = 231;
-
-fn logical_name_expr(
-    name: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-) -> proc_macro2::TokenStream {
-    let fallback = name.to_owned_expr();
-    if let Some(env_arg) = env {
-        let env_expr = env_arg.to_static_str_expr();
-        quote! {
-            std::env::var(#env_expr).unwrap_or_else(|_| #fallback)
-        }
-    } else {
-        fallback
-    }
-}
 
 fn unix_socket_path_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
     quote! {
@@ -70,8 +56,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     name: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -79,7 +64,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
     } else {
         quote! { #[derive(Clone)] }
     };
-    let name_expr = logical_name_expr(name, env);
+    let name_expr = endpoint_expr(named, name.to_owned_expr());
     let validate_logical_name = validate_logical_name_expr(&struct_name_str);
     let unix_socket_path = unix_socket_path_expr(&struct_name_str);
     let state_name = format_ident!("__{}LocalIpcListenState", struct_name);
@@ -110,7 +95,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         item_attrs: &unix_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &unix_framework_init_fn,
         managed_init_fn: &unix_managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -121,7 +106,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         item_attrs: &windows_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &windows_framework_init_fn,
         managed_init_fn: &windows_managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -524,8 +509,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
     name: &StringTemplateArg,
-    env: Option<&StringTemplateArg>,
-    eager: bool,
+    named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
     let clone_derive = if has_clone_derive(attrs) {
@@ -533,7 +517,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
     } else {
         quote! { #[derive(Clone)] }
     };
-    let name_expr = logical_name_expr(name, env);
+    let name_expr = endpoint_expr(named, name.to_owned_expr());
     let validate_logical_name = validate_logical_name_expr(&struct_name_str);
     let unix_socket_path = unix_socket_path_expr(&struct_name_str);
 
@@ -560,7 +544,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         item_attrs: &unix_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,
@@ -571,7 +555,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         item_attrs: &windows_cfg,
         user_span: struct_name.span(),
         param_entries: &[],
-        eager,
+        eager: named.eager,
         framework_init_fn: &framework_init_fn,
         managed_init_fn: &managed_init_fn,
         helper_style: HelperStyle::Fallible,

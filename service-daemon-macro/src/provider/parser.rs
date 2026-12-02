@@ -52,9 +52,9 @@ fn is_template_name(ident: &Ident) -> bool {
 
 fn unknown_provider_attr_error(key: &Ident, include_head_keys: bool) -> syn::Error {
     let supported = if include_head_keys {
-        "default, template, env, capacity, eager"
+        "default, template, env, secret, capacity, eager"
     } else {
-        "env, capacity, eager"
+        "env, secret, capacity, eager"
     };
     syn::Error::new(
         key.span(),
@@ -101,7 +101,7 @@ pub enum ProviderHead {
     ///
     /// The macro generates a `Default` impl using this value.
     DefaultExpr {
-        /// The default value expression, or `None` for env-only providers.
+        /// The default value expression, or `None` for required configuration.
         default_value: Option<syn::Expr>,
     },
 }
@@ -111,6 +111,8 @@ pub enum ProviderHead {
 pub struct ProviderNamedAttrs {
     /// Optional environment variable override (shared across all kinds).
     pub env: Option<StringTemplateArg>,
+    /// Optional UTF-8 file override under /run/secrets.
+    pub secret: Option<StringTemplateArg>,
     /// Optional capacity for queue-like templates.
     pub capacity: Option<usize>,
     /// Whether this provider should be initialized eagerly at daemon startup.
@@ -340,13 +342,8 @@ impl Parse for ProviderArgs {
                         default_value: Some(input.parse::<syn::Expr>()?),
                     },
                     "template" => parse_explicit_template_head(input)?,
-                    "env" => {
-                        set_once(
-                            &mut named.env,
-                            &key,
-                            "env",
-                            input.parse::<StringTemplateArg>()?,
-                        )?;
+                    "env" | "secret" => {
+                        parse_value_source(input, &mut named, &key)?;
                         ProviderHead::DefaultExpr {
                             default_value: None,
                         }
@@ -422,13 +419,8 @@ impl ProviderArgs {
             input.parse::<Token![=]>()?;
 
             match key.to_string().as_str() {
-                "env" => {
-                    set_once(
-                        &mut named.env,
-                        &key,
-                        "env",
-                        input.parse::<StringTemplateArg>()?,
-                    )?;
+                "env" | "secret" => {
+                    parse_value_source(input, &mut named, &key)?;
                 }
                 "capacity" => {
                     let lit: syn::LitInt = input.parse()?;
@@ -461,10 +453,66 @@ impl ProviderArgs {
     }
 }
 
+fn parse_value_source(
+    input: ParseStream,
+    named: &mut ProviderNamedAttrs,
+    key: &Ident,
+) -> syn::Result<()> {
+    let name = key.to_string();
+    let slot = if key == "secret" {
+        &mut named.secret
+    } else {
+        &mut named.env
+    };
+    set_once(slot, key, &name, input.parse::<StringTemplateArg>()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use quote::quote;
+
+    #[test]
+    fn parses_secret_with_or_without_a_default() {
+        for (input, has_default) in [
+            (quote!(secret = SECRET_FILE, env = "PORT"), false),
+            (quote!(env = "PORT", secret = SECRET_FILE), false),
+            (quote!(8080, secret = SECRET_FILE, env = "PORT"), true),
+            (
+                quote!(default = 8080, env = "PORT", secret = SECRET_FILE),
+                true,
+            ),
+        ] {
+            let args = parse_args(input).unwrap();
+            assert!(matches!(
+                args.head,
+                ProviderHead::DefaultExpr { default_value } if default_value.is_some() == has_default
+            ));
+            assert!(matches!(
+                args.named.secret,
+                Some(StringTemplateArg::Path(path)) if path.is_ident("SECRET_FILE")
+            ));
+            assert_eq!(args.named.env.unwrap().value(), "PORT");
+        }
+    }
+
+    #[test]
+    fn parses_template_secret_and_rejects_invalid_arguments() {
+        let args = parse_args(quote!(Listen(8080), secret = "app_port")).unwrap();
+        assert!(
+            matches!(args.head, ProviderHead::BuiltinTemplate { name, .. } if name == "Listen")
+        );
+        assert_eq!(args.named.secret.unwrap().value(), "app_port");
+
+        let error = parse_args(quote!(secret = "first", secret = "second")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate provider attribute `secret`")
+        );
+        assert!(parse_args(quote!(secret = 8080)).is_err());
+        assert!(parse_args(quote!(secret = make_name())).is_err());
+    }
 
     #[test]
     fn listen_port_arguments() {
