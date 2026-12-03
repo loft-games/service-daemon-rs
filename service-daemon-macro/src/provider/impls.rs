@@ -8,26 +8,14 @@ pub(super) fn generate_secret_read(secret: &StringTemplateArg) -> proc_macro2::T
     quote! { service_daemon::__private::read_provider_secret(#name) }
 }
 
-/// Resolve the raw value and whether it came from a secret file.
-pub(super) fn generate_value_override(
+/// Resolve an optional environment override.
+pub(super) fn generate_env_override(
     named: &ProviderNamedAttrs,
-    secret_error: proc_macro2::TokenStream,
 ) -> Option<proc_macro2::TokenStream> {
-    let env = named.env.as_ref().map(|env| {
+    named.env.as_ref().map(|env| {
         let name = env.to_static_str_expr();
-        quote! { std::env::var(#name).ok().map(|value| (value, false)) }
-    });
-    match &named.secret {
-        Some(secret) => {
-            let read = generate_secret_read(secret);
-            let secret = quote! { (#read.map_err(#secret_error)?).map(|value| (value, true)) };
-            Some(match env {
-                Some(env) => quote! { #secret.or_else(|| #env) },
-                None => secret,
-            })
-        }
-        None => env,
-    }
+        quote! { std::env::var(#name).ok() }
+    })
 }
 
 /// Return shape for generated provider helpers.

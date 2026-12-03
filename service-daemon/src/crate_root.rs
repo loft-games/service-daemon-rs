@@ -17,6 +17,7 @@ pub use core::logging::{
     try_init_logging,
 };
 pub use core::managed_state::{Mutex, RwLock, TrackedNotify, TrackedSender};
+pub use core::secret::Secret;
 pub use core::service_daemon::{
     DaemonInstanceHandle, RestartPolicy, RestartPolicyBuilder, ServiceDaemon, ServiceDaemonBuilder,
 };
@@ -123,7 +124,7 @@ pub mod prelude {
     pub use crate::{
         DaemonDiagnosticsSnapshot, DaemonInstanceHandle, DaemonInstanceId, DaemonRuntimeSnapshot,
         DiagnosticRuntimeLane, IpcStream, ManagedProvided, Provided, ProviderContract,
-        ReadinessSnapshot, ServiceDaemon, ServiceError, ServiceHandle, ServiceInputDescriptor,
+        ReadinessSnapshot, Secret, ServiceDaemon, ServiceError, ServiceHandle, ServiceInputDescriptor,
         ServiceInstanceHandle, ServicePriority, ServiceRuntimeSnapshot, ServiceScheduling,
         ServiceStatus, TT, TriggerPolicyOverlay, TriggerPolicyOverlayError,
         TriggerPressureSnapshot, TriggerRuntimeSnapshot, WatchableProvided,

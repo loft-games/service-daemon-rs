@@ -4,9 +4,9 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
+use super::super::parser::{EndpointArg, ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::{endpoint_display, endpoint_expr, endpoint_io_display};
+use super::{EndpointStorage, endpoint_display, endpoint_expr, endpoint_io_display};
 
 // ---------------------------------------------------------------------------
 // Shared helpers for path-based templates (UnixListen / UnixConnect)
@@ -51,7 +51,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    addr: &StringTemplateArg,
+    addr: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -61,7 +61,24 @@ pub(in crate::provider) fn generate_unix_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    let addr_expr = endpoint_expr(named, addr.to_owned_expr());
+    let addr_expr = endpoint_expr(addr, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(addr);
+    let listener_type = storage.ty(quote! { std::sync::Arc<std::os::unix::net::UnixListener> });
+    let listener_value = storage.wrap(quote! { std::sync::Arc::new(listener) });
+    let listener = storage.borrow(quote! { self.0 });
+    let format_listener = storage.format(
+        quote! { self.0 },
+        quote! {
+                    match self.0.local_addr() {
+                        Ok(addr) => match addr.as_pathname() {
+                            Some(p) => write!(f, "{}", p.display()),
+                            None => write!(f, "<unnamed>"),
+                        },
+                        Err(_) => write!(f, "<unresolved>"),
+                    }
+        },
+    );
+
     let compile_error_guard = unix_only_compile_error_guard("UnixListen");
     let display_path = endpoint_display(quote! { path });
     let display_metadata_error = endpoint_io_display(quote! { metadata_err });
@@ -205,15 +222,15 @@ pub(in crate::provider) fn generate_unix_listen_template(
         #[cfg(unix)]
         #(#attrs)*
         #clone_derive
-        #vis struct #struct_name(pub std::sync::Arc<std::os::unix::net::UnixListener>);
+        #vis struct #struct_name(pub #listener_type);
 
         #[cfg(unix)]
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (path, from_secret) = #addr_expr;
+                let (path, sensitive) = #addr_expr;
                 #bind_prelude
                 #bind_and_classify
-                Ok(Self(std::sync::Arc::new(listener)))
+                Ok(Self(#listener_value))
             }
         }
 
@@ -221,7 +238,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         impl std::ops::Deref for #struct_name {
             type Target = std::os::unix::net::UnixListener;
             fn deref(&self) -> &std::os::unix::net::UnixListener {
-                &self.0
+                #listener
             }
         }
 
@@ -231,13 +248,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         #[cfg(unix)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self.0.local_addr() {
-                    Ok(addr) => match addr.as_pathname() {
-                        Some(p) => write!(f, "{}", p.display()),
-                        None => write!(f, "<unnamed>"),
-                    },
-                    Err(_) => write!(f, "<unresolved>"),
-                }
+                #format_listener
             }
         }
 
@@ -259,7 +270,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
             // POSIX dup() is not guaranteed to inherit O_NONBLOCK across libc
             // implementations, so relying on inheritance is not portable.
             pub fn get(&self) -> std::io::Result<service_daemon::__private::tokio::net::UnixListener> {
-                let cloned = self.0.try_clone()?;
+                let cloned = #listener.try_clone()?;
                 cloned.set_nonblocking(true)?;
                 service_daemon::__private::tokio::net::UnixListener::from_std(cloned)
             }
@@ -279,7 +290,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
 
             /// Returns the local address this socket is bound to.
             pub fn local_addr(&self) -> std::io::Result<std::os::unix::net::SocketAddr> {
-                self.0.local_addr()
+                #listener.local_addr()
             }
         }
     };
@@ -301,7 +312,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    addr: &StringTemplateArg,
+    addr: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -311,7 +322,18 @@ pub(in crate::provider) fn generate_unix_connect_template(
         quote! { #[derive(Clone)] }
     };
 
-    let addr_expr = endpoint_expr(named, addr.to_owned_expr());
+    let addr_expr = endpoint_expr(addr, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(addr);
+    let path_type = storage.ty(quote! { std::sync::Arc<std::path::PathBuf> });
+    let path_value = storage.wrap(quote! { std::sync::Arc::new(std::path::PathBuf::from(path)) });
+    let path = storage.borrow(quote! { self.path });
+    let format_path = storage.format(
+        quote! { self.path },
+        quote! {
+            write!(f, "{}", self.path.display())
+        },
+    );
+
     let compile_error_guard = unix_only_compile_error_guard("UnixConnect");
 
     let type_tokens = quote! { #struct_name };
@@ -357,14 +379,14 @@ pub(in crate::provider) fn generate_unix_connect_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            path: std::sync::Arc<std::path::PathBuf>,
+            path: #path_type,
         }
 
 
         #[cfg(unix)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.path.display())
+                #format_path
             }
         }
 
@@ -376,7 +398,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
             pub async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
                 let (path, _) = #addr_expr;
                 Ok(Self {
-                    path: std::sync::Arc::new(std::path::PathBuf::from(path)),
+                    path: #path_value,
                 })
             }
 
@@ -387,7 +409,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
             /// returned stream themselves; the framework does not pool because
             /// UDS connections are local and cheap.
             pub async fn try_connect(&self) -> std::io::Result<service_daemon::__private::tokio::net::UnixStream> {
-                service_daemon::__private::tokio::net::UnixStream::connect(&*self.path).await
+                service_daemon::__private::tokio::net::UnixStream::connect(&**#path).await
             }
 
             /// Open a fresh connection as a platform-neutral local IPC stream.
@@ -397,7 +419,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
 
             /// Returns the configured socket path.
             pub fn path(&self) -> &std::path::Path {
-                &self.path
+                #path
             }
         }
     };

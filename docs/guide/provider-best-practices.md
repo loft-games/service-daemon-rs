@@ -37,24 +37,44 @@ Thus `" OFF "` means `false`, and `"   "` uses the default for a bool. For a
 follow their underlying type. Socket and address templates apply their own
 validation to the selected value.
 
-```rust,ignore
-#[derive(Clone)]
-#[provider(8080, secret = "app_port", env = "PORT")]
-pub struct Port(pub u16);
+For sensitive configuration, declare a single-field tuple struct with the
+`Secret` template.
+
+```rust
+use service_daemon::provider;
+
+#[provider(Secret("app_port"), env = "PORT")]
+pub struct SecretValue(u64);
 ```
 
-The provider reads `/run/secrets/app_port` first. If the file is missing, it
-tries `PORT` and then the declared default. Both `secret` and `env` accept a
-string literal or a path to a `const` or `static` of type `&'static str`.
-`secret` takes a file name. The file is read as UTF-8, and the selected value
-passes through the same conversion rules as an environment value. An empty or
-invalid secret value follows those rules without consulting the environment.
-Other file errors, including invalid UTF-8, fail initialization. If you omit
-the default, a value from the secret file or environment is required.
+This reads `/run/secrets/app_port` as UTF-8 and tries `PORT` only if the file
+is missing. The environment fallback is optional. Initialization fails if both
+sources are missing or the selected value is empty or invalid. A file read
+error also fails initialization. Both names
+accept string literals or paths to `const` or `static` values of type
+`&'static str`. The value uses the same type conversion as environment
+configuration. The provider stores a `Secret<T>`, redacts `Display` and
+`Debug` for either source, and exposes the value through `expose_secret()`.
 
-Built-in endpoint providers redact values read from secret files in
-initialization errors and logs, including retry history and daemon diagnostics.
-Environment overrides and defaults retain their endpoint details.
+Nest `Secret("name")` inside an endpoint template to read its address, path, or
+name using the same precedence.
+
+```rust
+use service_daemon::provider;
+
+#[provider(Listen(Secret("bind_addr")), env = "BIND_ADDR")]
+pub struct ServerListener;
+```
+
+The TCP, Unix socket, Windows named pipe, and LocalIpc templates redact sensitive
+endpoint details in formatting and initialization diagnostics. Their explicit
+accessors, such as `local_addr()`, `path()`, and `name()`, still return the
+actual endpoint. Plain endpoint declarations retain their normal formatting.
+
+Migrate declarations with `secret = ...` to the standalone or nested
+`Secret("name")` template. A sensitive provider requires a configured value from
+the file or environment. The macro supplies `Clone` and `Debug` for value
+providers. Put any explicit `#[derive(...)]` below `#[provider(...)]`.
 
 ## 2. Prefer `#[provider] async fn` for custom resources
 

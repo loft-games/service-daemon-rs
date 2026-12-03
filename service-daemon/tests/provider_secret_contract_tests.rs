@@ -1,9 +1,7 @@
 #[path = "support/provider_context.rs"]
 mod provider_context;
 
-use service_daemon::{
-    Provided, ProviderError, Registry, RestartPolicy, ServiceDaemon, provider, service,
-};
+use service_daemon::{ProviderError, Registry, RestartPolicy, ServiceDaemon, provider, service};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -18,47 +16,52 @@ const REDACTED: &str = "<redacted secret>";
 static SECRET_FIXTURES: Mutex<()> = Mutex::new(());
 
 #[derive(Clone)]
-#[provider(7, env = ENV, secret = PORT_FILE)]
-struct DefaultPort(u16);
+#[provider(7, env = ENV)]
+struct PlainPort(u16);
 
-#[derive(Clone)]
-#[provider(secret = PORT_FILE, env = ENV)]
+#[provider(Secret(PORT_FILE), env = ENV)]
 struct RequiredPort(u16);
 
-#[derive(Clone)]
-#[provider(secret = PORT_FILE)]
+#[provider(Secret(PORT_FILE))]
+#[derive(Clone, Debug)]
 struct RequiredText(String);
 
-#[derive(Clone, Debug)]
-#[provider(7, secret = "../invalid-name", env = ENV)]
+#[provider(Secret("../invalid-name"), env = ENV)]
 struct InvalidSecretName(u16);
 
-#[provider(LocalIpcConnect("default-ipc"), secret = "service-daemon-rs-test-ipc-45a1f1", env = ENV)]
-struct IpcClient;
-
-#[provider(Listen(0), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(Listen(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretTcp;
 
+#[provider(Listen(0))]
+struct PlainTcp;
+
 #[cfg(unix)]
-#[provider(UnixListen("unused.sock"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(UnixListen(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretUnixListener;
 
 #[cfg(unix)]
-#[provider(UnixConnect("unused.sock"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(UnixConnect(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretUnixClient;
 
 #[cfg(windows)]
-#[provider(NamedPipeListen(r"\\.\pipe\unused"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(NamedPipeListen(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretPipeListener;
 
 #[cfg(windows)]
-#[provider(NamedPipeConnect(r"\\.\pipe\unused"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(NamedPipeConnect(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretPipeClient;
 
-#[provider(LocalIpcListen("unused"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(LocalIpcListen(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretIpcListener;
 
-#[provider(LocalIpcConnect("unused"), secret = ENDPOINT_FILE, env = ENV)]
+#[provider(LocalIpcConnect(Secret(ENDPOINT_FILE)), env = ENV)]
+#[derive(Debug)]
 struct SecretIpcClient;
 
 #[service(tags = ["__secret_endpoint_retry"])]
@@ -76,7 +79,10 @@ fn run_case_with_stderr(case: &str, env: Option<&str>) -> String {
         .args(["--exact", "secret_provider_child", "--nocapture"])
         .env(CASE, case)
         .env_remove(ENV);
-    if case == "endpoint-secret-local-ipc-stale" {
+    if matches!(
+        case,
+        "endpoint-secret-local-ipc-stale" | "endpoint-file-ipc"
+    ) {
         command.env("XDG_RUNTIME_DIR", "/run/secrets/sd-test-runtime");
     }
     if let Some(env) = env {
@@ -93,18 +99,40 @@ fn run_case_with_stderr(case: &str, env: Option<&str>) -> String {
 }
 
 #[test]
-fn missing_secret_uses_environment_then_default() {
+fn missing_secret_uses_environment_and_reports_missing_sources() {
     let _fixtures = SECRET_FIXTURES.lock().unwrap();
     run_case("env", Some("23"));
     run_case("default", None);
     run_case("invalid-name", Some("23"));
+    run_case("malformed-env", Some("invalid-port"));
 }
 
 #[test]
-fn endpoint_environment_fallback_keeps_diagnostics() {
+fn endpoint_environment_fallback_redacts_diagnostics() {
     let _fixtures = SECRET_FIXTURES.lock().unwrap();
     run_case("endpoint-env-port", Some(INVALID_PORT));
     run_case("endpoint-env-name", Some(INVALID_ENDPOINT));
+}
+
+#[test]
+fn successful_endpoint_formatting_redacts_sensitive_values() {
+    let _fixtures = SECRET_FIXTURES.lock().unwrap();
+    run_case("endpoint-value-tcp", Some("127.0.0.1:0"));
+
+    #[cfg(unix)]
+    {
+        let socket = std::env::temp_dir().join(format!("sd-secret-{}.sock", std::process::id()));
+        run_case("endpoint-value-unix", socket.to_str());
+        std::fs::remove_file(socket).unwrap();
+    }
+    #[cfg(windows)]
+    run_case(
+        "endpoint-value-pipe",
+        Some(r"\\.\pipe\sd-test-secret-45a1f1"),
+    );
+
+    let ipc = format!("sd-test-secret-ipc-{}", std::process::id());
+    run_case("endpoint-value-ipc", Some(&ipc));
 }
 
 #[cfg(target_os = "linux")]
@@ -119,6 +147,8 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     let _fixtures = SECRET_FIXTURES.lock().unwrap();
     let file = Path::new("/run/secrets").join(ENDPOINT_FILE);
     fs::File::create_new(&file).unwrap();
+    fs::write(&file, "127.0.0.1:0").unwrap();
+    run_case("endpoint-value-tcp", None);
     fs::write(&file, INVALID_PORT).unwrap();
     run_case("endpoint-secret-port", Some("0"));
     fs::write(&file, INVALID_ENDPOINT).unwrap();
@@ -134,6 +164,8 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     assert!(stderr.contains("Removed stale Unix socket file before binding"));
     assert!(stderr.contains(REDACTED));
     assert!(!stderr.contains(path));
+    fs::remove_file(&socket).unwrap();
+    run_case("endpoint-value-unix", None);
     fs::remove_file(socket).unwrap();
 
     let logical_name = "ipc-fixture-45a1f1";
@@ -151,6 +183,8 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     assert!(stderr.contains("Removed stale local IPC Unix socket file before binding"));
     assert!(stderr.contains(REDACTED));
     assert!(!stderr.contains(logical_name));
+    fs::remove_file(&socket).unwrap();
+    run_case("endpoint-file-ipc", None);
     fs::remove_file(socket).unwrap();
     fs::remove_dir(dir).unwrap();
     fs::remove_dir(runtime).unwrap();
@@ -166,31 +200,32 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     fs::remove_file(file).unwrap();
 }
 
-fn assert_endpoint_error(error: ProviderError, detail: &str, value: &str, secret: bool) {
+fn assert_endpoint_error(error: ProviderError, detail: &str, value: &str) {
     let ProviderError::Fatal(message) = error else {
         panic!("expected fatal endpoint failure, got {error:?}");
     };
     assert!(message.contains(detail), "{message}");
-    if secret {
-        assert!(message.contains(REDACTED), "{message}");
-        assert!(!message.contains(value), "{message}");
-    } else {
-        assert!(message.contains(value), "{message}");
-    }
+    assert!(message.contains(REDACTED), "{message}");
+    assert!(!message.contains(value), "{message}");
 }
 
-async fn check_ipc_name_errors(secret: bool) {
+fn assert_redacted<T: std::fmt::Display + std::fmt::Debug>(provider: &T, raw: &str) {
+    assert_eq!(provider.to_string(), REDACTED);
+    let debug = format!("{provider:?}");
+    assert!(debug.contains(REDACTED), "{debug}");
+    assert!(!debug.contains(raw), "{debug}");
+}
+
+async fn check_ipc_name_errors() {
     assert_endpoint_error(
         SecretIpcListener::try_new().err().unwrap(),
         "local IPC logical name",
         INVALID_ENDPOINT,
-        secret,
     );
     assert_endpoint_error(
         SecretIpcClient::try_new().await.err().unwrap(),
         "local IPC logical name",
         INVALID_ENDPOINT,
-        secret,
     );
     #[cfg(windows)]
     {
@@ -198,13 +233,11 @@ async fn check_ipc_name_errors(secret: bool) {
             SecretPipeListener::try_new().err().unwrap(),
             "local Windows named pipe",
             INVALID_ENDPOINT,
-            secret,
         );
         assert_endpoint_error(
             SecretPipeClient::try_new().await.err().unwrap(),
             "local Windows named pipe",
             INVALID_ENDPOINT,
-            secret,
         );
     }
 }
@@ -256,12 +289,9 @@ fn secret_file_precedes_env_and_read_errors_are_fatal() {
     let _fixtures = SECRET_FIXTURES.lock().unwrap();
     let root = Path::new("/run/secrets");
     let port = root.join(PORT_FILE);
-    let ipc = root.join("service-daemon-rs-test-ipc-45a1f1");
     // Exclusive creation avoids overwriting any existing files.
     fs::File::create_new(&port).unwrap();
-    fs::File::create_new(&ipc).unwrap();
     fs::write(&port, " 42 \n").unwrap();
-    fs::write(&ipc, "secret-ipc").unwrap();
     run_case("secret", Some("23"));
 
     fs::write(&port, "invalid-port").unwrap();
@@ -272,7 +302,6 @@ fn secret_file_precedes_env_and_read_errors_are_fatal() {
     run_case("unreadable", Some("23"));
 
     fs::remove_file(port).unwrap();
-    fs::remove_file(ipc).unwrap();
 }
 
 #[tokio::test]
@@ -297,10 +326,9 @@ async fn secret_provider_child() {
                 SecretTcp::try_new().err().unwrap(),
                 "Listen port",
                 INVALID_PORT,
-                case == "endpoint-secret-port",
             ),
             "endpoint-env-name" | "endpoint-secret-name" => {
-                check_ipc_name_errors(case == "endpoint-secret-name").await;
+                check_ipc_name_errors().await;
             }
             #[cfg(unix)]
             "endpoint-secret-unix-conflict" => {
@@ -310,7 +338,6 @@ async fn secret_provider_child() {
                     SecretUnixListener::try_new().err().unwrap(),
                     "held by another live process",
                     path,
-                    true,
                 );
             }
             #[cfg(unix)]
@@ -321,38 +348,80 @@ async fn secret_provider_child() {
             "endpoint-secret-local-ipc-stale" => {
                 SecretIpcListener::try_new().unwrap();
             }
+            "endpoint-value-tcp" => {
+                let endpoint = SecretTcp::try_new().unwrap();
+                let addr = endpoint.local_addr().unwrap().to_string();
+                assert_redacted(&endpoint, &addr);
+                let plain = PlainTcp::try_new().unwrap();
+                assert_eq!(plain.to_string(), plain.local_addr().unwrap().to_string());
+            }
+            #[cfg(unix)]
+            "endpoint-value-unix" => {
+                let listener = SecretUnixListener::try_new().unwrap();
+                let client = SecretUnixClient::try_new().await.unwrap();
+                let bound = listener.local_addr().unwrap();
+                assert_eq!(bound.as_pathname(), Some(client.path()));
+                let path = client.path().to_str().unwrap();
+                assert_redacted(&listener, path);
+                assert_redacted(&client, path);
+            }
+            #[cfg(windows)]
+            "endpoint-value-pipe" => {
+                let listener = SecretPipeListener::try_new().unwrap();
+                let client = SecretPipeClient::try_new().await.unwrap();
+                assert_eq!(listener.name(), client.name());
+                assert_redacted(&listener, listener.name());
+                assert_redacted(&client, client.name());
+            }
+            "endpoint-value-ipc" | "endpoint-file-ipc" => {
+                let listener = SecretIpcListener::try_new().unwrap();
+                let client = SecretIpcClient::try_new().await.unwrap();
+                assert_eq!(listener.name(), client.name());
+                assert_redacted(&listener, listener.name());
+                assert_redacted(&client, client.name());
+                #[cfg(unix)]
+                if case == "endpoint-value-ipc" {
+                    let runtime = service_daemon::__private::unix_local_ipc_runtime_dir().unwrap();
+                    std::fs::remove_file(runtime.join(format!("{}.sock", listener.name()))).unwrap();
+                }
+            }
             "env" => {
-                assert_eq!(DefaultPort::default().0, 23);
-                assert_eq!(RequiredPort::resolve().await.unwrap().0, 23);
-                assert_eq!(IpcClient::try_new().await.unwrap().name(), "23");
+                assert_eq!(PlainPort::default().to_string(), "23");
+                let value = RequiredPort::resolve().await.unwrap();
+                assert_eq!(*value.expose_secret(), 23);
+                assert_redacted(&*value, "23");
+                let value = RequiredPort::resolve_managed().await.unwrap();
+                assert_eq!(*value.expose_secret(), 23);
             }
             "default" => {
-                assert_eq!(DefaultPort::default().0, 7);
-                assert_eq!(DefaultPort::resolve_managed().await.unwrap().0, 7);
-                assert_eq!(IpcClient::try_new().await.unwrap().name(), "default-ipc");
+                assert_eq!(PlainPort::default().to_string(), "7");
                 let error = RequiredPort::resolve().await.err().unwrap();
                 assert!(error.to_string().contains("not set"));
+                let error = RequiredText::resolve().await.err().unwrap();
+                assert!(error.to_string().contains("is missing"));
+                let error = SecretTcp::try_new().err().unwrap();
+                assert!(matches!(error, ProviderError::Fatal(message) if message.contains("is missing")));
             }
             "invalid-name" => {
-                let error = <InvalidSecretName as Provided>::resolve().await.unwrap_err();
+                let error = InvalidSecretName::resolve().await.unwrap_err();
                 assert!(error.to_string().contains("must be a file name"));
             }
             "secret" => {
-                assert_eq!(DefaultPort::default().0, 42);
-                assert_eq!(DefaultPort::resolve_managed().await.unwrap().0, 42);
-                assert_eq!(RequiredPort::resolve().await.unwrap().0, 42);
-                assert_eq!(RequiredText::resolve().await.unwrap().0, " 42 \n");
-                assert_eq!(IpcClient::try_new().await.unwrap().name(), "secret-ipc");
+                let value = RequiredPort::resolve().await.unwrap();
+                assert_eq!(*value.expose_secret(), 42);
+                assert_redacted(&*value, "42");
+                let value = RequiredText::resolve().await.unwrap();
+                assert_eq!(value.expose_secret(), " 42 \n");
+                assert_redacted(&*value, "42");
             }
-            "malformed" | "empty" => {
-                assert_eq!(DefaultPort::default().0, 7);
+            "malformed" | "empty" | "malformed-env" => {
                 let error = RequiredPort::resolve().await.err().unwrap().to_string();
                 let expected = if case == "empty" { "is empty" } else { "cannot be parsed" };
                 assert!(error.contains(expected), "{error}");
                 assert!(!error.contains("invalid-port"));
             }
             "unreadable" => {
-                let error = DefaultPort::resolve_managed().await.err().unwrap();
+                let error = RequiredPort::resolve_managed().await.err().unwrap();
                 assert!(matches!(error, ProviderError::Fatal(message) if message.contains("cannot read provider secret")));
             }
             _ => panic!("unknown test case {case}"),

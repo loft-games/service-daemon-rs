@@ -12,37 +12,118 @@
 
 use quote::quote;
 
-use super::impls::generate_value_override;
-use super::parser::ProviderNamedAttrs;
+use super::impls::{generate_env_override, generate_secret_read};
+use super::parser::{EndpointArg, ProviderNamedAttrs};
 
-fn endpoint_expr(
+fn endpoint_expr<T>(
+    endpoint: &EndpointArg<T>,
     named: &ProviderNamedAttrs,
-    fallback: proc_macro2::TokenStream,
+    plain: impl FnOnce(&T) -> proc_macro2::TokenStream,
 ) -> proc_macro2::TokenStream {
-    match generate_value_override(
-        named,
-        quote! { |error| service_daemon::ProviderError::Fatal(error.to_string()) },
-    ) {
-        Some(value) => quote! { #value.unwrap_or_else(|| (#fallback, false)) },
-        None => quote! { (#fallback, false) },
+    let env = generate_env_override(named);
+    match endpoint {
+        EndpointArg::Plain(value) => {
+            let fallback = plain(value);
+            match env {
+                Some(value) => quote! { (#value.unwrap_or_else(|| #fallback), false) },
+                None => quote! { (#fallback, false) },
+            }
+        }
+        EndpointArg::Secret(file) => {
+            let read = generate_secret_read(file);
+            let name = file.to_static_str_expr();
+            let missing = quote! {
+                service_daemon::ProviderError::Fatal(format!(
+                    "Required secret '{}' for the endpoint is missing and no environment fallback is set",
+                    #name
+                ))
+            };
+            let fallback = match env {
+                Some(value) => quote! { #value.ok_or_else(|| #missing)? },
+                None => quote! { return Err(#missing) },
+            };
+            quote! {{
+                let value = match #read.map_err(|error| service_daemon::ProviderError::Fatal(error.to_string()))? {
+                    Some(value) => value,
+                    None => #fallback,
+                };
+                if value.is_empty() {
+                    return Err(service_daemon::ProviderError::Fatal(
+                        "Sensitive endpoint configuration is empty".to_owned(),
+                    ));
+                }
+                (value, true)
+            }}
+        }
+    }
+}
+
+/// Keep the usual endpoint field types for plain declarations and use redacting
+/// storage for explicitly sensitive endpoints.
+struct EndpointStorage {
+    sensitive: bool,
+}
+
+impl EndpointStorage {
+    fn new<T>(endpoint: &EndpointArg<T>) -> Self {
+        Self {
+            sensitive: matches!(endpoint, EndpointArg::Secret(_)),
+        }
+    }
+
+    fn ty(&self, inner: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        if self.sensitive {
+            quote! { service_daemon::Secret<#inner> }
+        } else {
+            inner
+        }
+    }
+
+    fn wrap(&self, value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        if self.sensitive {
+            quote! { service_daemon::Secret::new(#value) }
+        } else {
+            value
+        }
+    }
+
+    fn borrow(&self, field: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        if self.sensitive {
+            quote! { #field.expose_secret() }
+        } else {
+            quote! { (&#field) }
+        }
+    }
+
+    fn format(
+        &self,
+        field: proc_macro2::TokenStream,
+        plain: proc_macro2::TokenStream,
+    ) -> proc_macro2::TokenStream {
+        if self.sensitive {
+            quote! { std::fmt::Display::fmt(&#field, f) }
+        } else {
+            plain
+        }
     }
 }
 
 // Redact both the selected endpoint and strings derived from it, such as socket paths.
 fn endpoint_display(value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     quote! {
-        if from_secret { "<redacted secret>".to_owned() } else { (#value).to_string() }
+        if sensitive { "<redacted secret>".to_owned() } else { (#value).to_string() }
     }
 }
 
 // I/O errors can contain arbitrary text. Keep only the error kind for secret endpoints.
 fn endpoint_io_display(error: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     quote! {
-        if from_secret { format!("{:?}", #error.kind()) } else { #error.to_string() }
+        if sensitive { format!("{:?}", #error.kind()) } else { #error.to_string() }
     }
 }
 
 mod context;
+pub(super) use context::has_derive;
 mod listen;
 mod local_ipc;
 mod memory;

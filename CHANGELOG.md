@@ -9,10 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Provider Secret Files**: Value providers and network endpoint templates
-  accept `secret = "NAME"`. They read `/run/secrets/NAME` before trying the
-  configured environment variable and default. Only a missing file permits
-  fallback to the environment.
+- **Secret providers**: `#[provider(Secret("NAME"), env = "FALLBACK")]` loads a
+  sensitive value from `/run/secrets/NAME` and consults the environment only when
+  the file is missing. Endpoint templates accept nested `Secret("NAME")` for
+  sensitive addresses, paths, and names. Formatting is redacted for both sources.
 
 ### Changed
 

@@ -4,9 +4,9 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
+use super::super::parser::{EndpointArg, ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::{endpoint_display, endpoint_expr, endpoint_io_display};
+use super::{EndpointStorage, endpoint_display, endpoint_expr, endpoint_io_display};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -28,7 +28,7 @@ fn unix_socket_path_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
 fn validate_logical_name_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
     let display_name = endpoint_display(quote! { name });
     quote! {
-        fn validate_logical_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
+        fn validate_logical_name(name: &str, sensitive: bool) -> std::result::Result<(), service_daemon::ProviderError> {
             if name.is_empty()
                 || !name.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
@@ -50,7 +50,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    name: &StringTemplateArg,
+    name: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -59,10 +59,32 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
     } else {
         quote! { #[derive(Clone)] }
     };
-    let name_expr = endpoint_expr(named, name.to_owned_expr());
+    let name_expr = endpoint_expr(name, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(name);
+    let name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let name_value = storage.wrap(quote! { std::sync::Arc::new(name) });
+    let name_ref = storage.borrow(quote! { self.name });
+    let format_name = storage.format(
+        quote! { self.name },
+        quote! {
+            write!(f, "{}", self.name)
+        },
+    );
+    let listener_type = storage.ty(quote! { std::sync::Arc<std::os::unix::net::UnixListener> });
+    let listener_value = storage.wrap(quote! { std::sync::Arc::new(listener) });
+    let listener = storage.borrow(quote! { self.listener });
+    let pipe_name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let pipe_name_value = storage.wrap(quote! { std::sync::Arc::new(pipe_name) });
+    let pipe_name_ref = storage.borrow(quote! { self.pipe_name });
     let validate_logical_name = validate_logical_name_expr(&struct_name_str);
     let unix_socket_path = unix_socket_path_expr(&struct_name_str);
     let state_name = format_ident!("__{}LocalIpcListenState", struct_name);
+    let state_type = storage.ty(quote! { std::sync::Arc<#state_name> });
+    let state_value = storage.wrap(quote! { std::sync::Arc::new(#state_name {
+        initial_server: service_daemon::__private::tokio::sync::Mutex::new(Some(first_server)),
+        accepted_rx: service_daemon::__private::tokio::sync::Mutex::new(None),
+    }) });
+    let state = storage.borrow(quote! { self.state });
     let display_name = endpoint_display(quote! { name });
     let display_path = endpoint_display(quote! { path.display() });
     let display_pipe = endpoint_display(quote! { pipe_name });
@@ -125,14 +147,14 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
-            listener: std::sync::Arc<std::os::unix::net::UnixListener>,
+            name: #name_type,
+            listener: #listener_type,
         }
 
         #[cfg(unix)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -142,8 +164,8 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #[cfg(unix)]
         impl #struct_name {
             fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_logical_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_logical_name(&name, sensitive)?;
                 let path = Self::unix_socket_path(&name)?;
                 let p = path.as_path();
                 match std::fs::symlink_metadata(p) {
@@ -238,8 +260,8 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                     ))
                 })?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    listener: std::sync::Arc::new(listener),
+                    name: #name_value,
+                    listener: #listener_value,
                 })
             }
 
@@ -247,7 +269,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
             #unix_socket_path
 
             fn get_listener(&self) -> std::io::Result<service_daemon::__private::tokio::net::UnixListener> {
-                let cloned = self.listener.try_clone()?;
+                let cloned = #listener.try_clone()?;
                 cloned.set_nonblocking(true)?;
                 service_daemon::__private::tokio::net::UnixListener::from_std(cloned)
             }
@@ -264,7 +286,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
 
             /// Returns the configured local IPC logical name.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
         }
 
@@ -291,16 +313,16 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
-            pipe_name: std::sync::Arc<String>,
-            state: std::sync::Arc<#state_name>,
+            name: #name_type,
+            pipe_name: #pipe_name_type,
+            state: #state_type,
             max_instances: Option<usize>,
         }
 
         #[cfg(windows)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -310,19 +332,16 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #[cfg(windows)]
         impl #struct_name {
             fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_logical_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_logical_name(&name, sensitive)?;
                 let pipe_name = Self::pipe_name(&name);
                 let first_server = Self::create_server_instance(&pipe_name, true).map_err(|error| {
-                    Self::classify_server_create_error(&name, &pipe_name, from_secret, true, error)
+                    Self::classify_server_create_error(&name, &pipe_name, sensitive, true, error)
                 })?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    pipe_name: std::sync::Arc::new(pipe_name),
-                    state: std::sync::Arc::new(#state_name {
-                        initial_server: service_daemon::__private::tokio::sync::Mutex::new(Some(first_server)),
-                        accepted_rx: service_daemon::__private::tokio::sync::Mutex::new(None),
-                    }),
+                    name: #name_value,
+                    pipe_name: #pipe_name_value,
+                    state: #state_value,
                     max_instances: None,
                 })
             }
@@ -361,7 +380,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
             fn classify_server_create_error(
                 name: &str,
                 pipe_name: &str,
-                from_secret: bool,
+                sensitive: bool,
                 is_first_instance: bool,
                 error: std::io::Error,
             ) -> service_daemon::ProviderError {
@@ -385,13 +404,13 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
             }
 
             async fn start_accept_manager_if_needed(&self) -> std::io::Result<()> {
-                let mut accepted_rx = self.state.accepted_rx.lock().await;
+                let mut accepted_rx = #state.accepted_rx.lock().await;
                 if accepted_rx.is_some() {
                     return Ok(());
                 }
 
                 let first_server = {
-                    let mut initial_server = self.state.initial_server.lock().await;
+                    let mut initial_server = #state.initial_server.lock().await;
                     initial_server.take().ok_or_else(|| {
                         std::io::Error::other("local IPC named pipe listener lost its initial server instance")
                     })?
@@ -400,8 +419,8 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                 let (accepted_tx, receiver) = service_daemon::__private::tokio::sync::mpsc::channel(1);
                 *accepted_rx = Some(receiver);
 
-                let name = std::sync::Arc::clone(&self.name);
-                let pipe_name = std::sync::Arc::clone(&self.pipe_name);
+                let name = std::sync::Arc::clone(#name_ref);
+                let pipe_name = std::sync::Arc::clone(#pipe_name_ref);
                 let max_instances = self.max_instances;
                 service_daemon::__private::tokio::spawn(async move {
                     Self::run_accept_manager(name, pipe_name, first_server, max_instances, accepted_tx).await;
@@ -491,7 +510,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
             ) -> std::io::Result<service_daemon::__private::tokio::net::windows::named_pipe::NamedPipeServer> {
                 self.start_accept_manager_if_needed().await?;
 
-                let mut accepted_rx = self.state.accepted_rx.lock().await;
+                let mut accepted_rx = #state.accepted_rx.lock().await;
                 let receiver = accepted_rx.as_mut().ok_or_else(|| {
                     std::io::Error::other("local IPC named pipe listener manager did not start")
                 })?;
@@ -508,7 +527,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
 
             /// Returns the configured local IPC logical name.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
         }
     };
@@ -521,7 +540,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    name: &StringTemplateArg,
+    name: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -530,7 +549,23 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
     } else {
         quote! { #[derive(Clone)] }
     };
-    let name_expr = endpoint_expr(named, name.to_owned_expr());
+    let name_expr = endpoint_expr(name, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(name);
+    let name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let name_value = storage.wrap(quote! { std::sync::Arc::new(name) });
+    let name_ref = storage.borrow(quote! { self.name });
+    let format_name = storage.format(
+        quote! { self.name },
+        quote! {
+            write!(f, "{}", self.name)
+        },
+    );
+    let path_type = storage.ty(quote! { std::sync::Arc<std::path::PathBuf> });
+    let path_value = storage.wrap(quote! { std::sync::Arc::new(path) });
+    let path = storage.borrow(quote! { self.path });
+    let pipe_name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let pipe_name_value = storage.wrap(quote! { std::sync::Arc::new(pipe_name) });
+    let pipe_name_ref = storage.borrow(quote! { self.pipe_name });
     let validate_logical_name = validate_logical_name_expr(&struct_name_str);
     let unix_socket_path = unix_socket_path_expr(&struct_name_str);
 
@@ -585,14 +620,14 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
-            path: std::sync::Arc<std::path::PathBuf>,
+            name: #name_type,
+            path: #path_type,
         }
 
         #[cfg(unix)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -602,12 +637,12 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #[cfg(unix)]
         impl #struct_name {
             async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_logical_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_logical_name(&name, sensitive)?;
                 let path = Self::unix_socket_path(&name)?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    path: std::sync::Arc::new(path),
+                    name: #name_value,
+                    path: #path_value,
                 })
             }
 
@@ -615,7 +650,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
             #unix_socket_path
 
             async fn connect_raw(&self) -> std::io::Result<service_daemon::__private::tokio::net::UnixStream> {
-                service_daemon::__private::tokio::net::UnixStream::connect(&*self.path).await
+                service_daemon::__private::tokio::net::UnixStream::connect(&**#path).await
             }
 
             /// Open a fresh connection as a platform-neutral local IPC stream.
@@ -625,7 +660,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
 
             /// Returns the configured local IPC logical name.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
         }
 
@@ -633,14 +668,14 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
-            pipe_name: std::sync::Arc<String>,
+            name: #name_type,
+            pipe_name: #pipe_name_type,
         }
 
         #[cfg(windows)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -650,12 +685,12 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #[cfg(windows)]
         impl #struct_name {
             async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_logical_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_logical_name(&name, sensitive)?;
                 let pipe_name = Self::pipe_name(&name);
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    pipe_name: std::sync::Arc::new(pipe_name),
+                    name: #name_value,
+                    pipe_name: #pipe_name_value,
                 })
             }
 
@@ -708,7 +743,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
             async fn connect_raw(
                 &self,
             ) -> std::io::Result<service_daemon::__private::tokio::net::windows::named_pipe::NamedPipeClient> {
-                Self::open_client_with_busy_retry(&self.pipe_name).await
+                Self::open_client_with_busy_retry(#pipe_name_ref).await
             }
 
             /// Open a fresh connection as a platform-neutral local IPC stream.
@@ -720,7 +755,7 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
 
             /// Returns the configured local IPC logical name.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
         }
     };

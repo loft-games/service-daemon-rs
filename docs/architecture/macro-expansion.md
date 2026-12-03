@@ -46,10 +46,11 @@ The supported provider attribute forms are:
 #[provider]
 #[provider("fallback")]
 #[provider("fallback", env = "CONFIG_ENV")]
-#[provider("fallback", secret = "config_value", env = "CONFIG_ENV")]
+#[provider(Secret("config_value"), env = "CONFIG_ENV")]
 #[provider(Notify)]
 #[provider(Queue(String), capacity = 128)]
 #[provider(Listen(8080), env = "BIND_ADDR", eager = true)]
+#[provider(Listen(Secret("bind_addr")), env = "BIND_ADDR")]
 #[provider(UnixListen("/run/app.sock"), eager = true)]
 #[provider(UnixConnect("/run/peer.sock"), env = "PEER_SOCK")]
 #[provider(NamedPipeListen(r"\\.\pipe\app"), eager = true)]
@@ -63,9 +64,13 @@ Shared attributes are parsed once and rejected at compile time if duplicated:
 | Attribute | Accepted on | Rule |
 | :--- | :--- | :--- |
 | `env = "NAME"` or `env = CONST_PATH` | value providers and provider templates | The environment variable overrides the fallback when present. The argument must be a string literal or a path to a `const`/`static &'static str`. |
-| `secret = "NAME"` or `secret = CONST_PATH` | value providers and endpoint templates | Read the UTF-8 file `/run/secrets/NAME` before checking `env`. The argument must be a file name supplied as a string literal or a path to a `const`/`static &'static str`. A missing file permits fallback. Other read errors fail initialization. |
 | `capacity = N` | `Queue(...)` only | `N` must be greater than zero; value providers reject `capacity`. |
 | `eager = true` / `eager = false` | all provider forms | The value must be a boolean literal, not an identifier or expression. |
+
+The `Secret("NAME")` head expands a single-field tuple struct into a provider
+holding `Secret<T>`. The same syntax inside an endpoint template selects
+redacting storage for the address, path, or name. Both read
+`/run/secrets/NAME` as UTF-8 and consult `env` only when the file is missing.
 
 `Listen` uses a dedicated `ListenArg` parser for integer ports and string
 literals. Numeric literals are checked against `u16` at compile time. Generated

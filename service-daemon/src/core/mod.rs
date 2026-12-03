@@ -10,6 +10,7 @@ pub mod provider_init;
 pub(crate) mod provider_executor;
 pub(crate) mod provider_scope;
 pub(crate) mod runtime_facts;
+pub(crate) mod secret;
 pub mod service_daemon;
 #[cfg(feature = "diagnostics")]
 pub mod topology_collector;

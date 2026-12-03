@@ -204,10 +204,12 @@ pub fn provider_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     let expanded = match parsed_item {
         Item::Struct(item_struct) => generate_struct_provider(item_struct, args),
         Item::Fn(item_fn) => {
-            if let Some(secret) = args.named.secret {
+            if let parser::ProviderHead::BuiltinTemplate { ref name, .. } = args.head
+                && name == "Secret"
+            {
                 Err(syn::Error::new_spanned(
-                    secret,
-                    "`secret` requires a single-field tuple struct or an endpoint template",
+                    name,
+                    "`Secret` requires a single-field tuple struct",
                 ))
             } else {
                 generate_async_fn_provider(item_fn, args.named.eager)

@@ -35,24 +35,23 @@ pub struct Port(pub i32);
 pub struct ApiKey(pub String);
 ```
 
+For sensitive values, declare a tuple struct with the `Secret` template.
+
 ```rust
 use service_daemon::provider;
 
-#[derive(Clone)]
-#[provider(8080, secret = "app_port", env = "PORT")]
-pub struct Port(pub u16);
+#[provider(Secret("app_port"), env = "PORT")]
+pub struct SecretPort(u16);
 ```
 
-The provider reads `/run/secrets/app_port` as UTF-8. If the file is missing, it
-tries `PORT` and then the declared default. Other file read errors fail
-initialization. `secret` takes a file name as a string literal or a path to a
-`const` or `static` of type `&'static str`. Value providers apply the same type
-conversion rules to either source. If you omit the default, configuration is
-required.
+The provider reads `/run/secrets/app_port` as UTF-8 and checks the optional
+`PORT` fallback only when that file is missing. Initialization requires valid
+configuration. The provider redacts formatting for either source. Use
+`expose_secret()` to borrow the value.
 
 ### Template providers
 
-Template names recognized by the macro: `Notify`, `Event`, `Queue`, `BQueue`,
+Template names recognized by the macro: `Secret`, `Notify`, `Event`, `Queue`, `BQueue`,
 `BroadcastQueue`, `Listen`, `UnixListen`, `UnixConnect`, `NamedPipeListen`,
 `NamedPipeConnect`, `LocalIpcListen`, `LocalIpcConnect`. The macro replaces the
 struct body with generated code.
@@ -114,11 +113,12 @@ Template syntax and initialization rules:
   `LocalIpcListen`/`LocalIpcConnect` take a string literal or `const/static
   &'static str` logical name containing only ASCII letters, digits, `.`, `_`, and
   `-`; `Queue`/`BQueue` take a **type**.
-- Network endpoint templates accept `secret` and use the same source order as
-  value providers before applying their template-specific validation.
+- Pass `Secret("name")` as an endpoint argument, as in
+  `#[provider(Listen(Secret("bind_addr")), env = "BIND_ADDR")]`, to use the
+  same source order and redact endpoint formatting and diagnostics.
 - Dynamic string expressions such as `format!(...)` or function calls are outside
   the public contract for template paths, env names, and secret names.
-- Named attributes (`env`, `secret`, `capacity`, `eager`) go **outside** the template
+- Named attributes (`env`, `capacity`, `eager`) go **outside** the template
   parentheses: `#[provider(Listen("addr"), env = "VAR")]`, never
   `#[provider(Listen("addr", env = "VAR"))]` (that is a compile error).
 

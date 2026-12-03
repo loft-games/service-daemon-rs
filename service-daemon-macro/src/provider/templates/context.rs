@@ -8,6 +8,10 @@ use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_imp
 /// This handles derive entries with generic arguments, such as
 /// `derive(MyMacro<A, B>, Clone)`.
 pub(super) fn has_clone_derive(attrs: &[syn::Attribute]) -> bool {
+    has_derive(attrs, "Clone")
+}
+
+pub(in crate::provider) fn has_derive(attrs: &[syn::Attribute], trait_name: &str) -> bool {
     attrs.iter().any(|attr| {
         if !attr.path().is_ident("derive") {
             return false;
@@ -19,8 +23,9 @@ pub(super) fn has_clone_derive(attrs: &[syn::Attribute]) -> bool {
         )
         .is_ok_and(|paths| {
             paths.iter().any(|path| {
-                // Match bare `Clone` or qualified `std::clone::Clone` / `core::clone::Clone`
-                path.segments.last().is_some_and(|seg| seg.ident == "Clone")
+                path.segments
+                    .last()
+                    .is_some_and(|seg| seg.ident == trait_name)
             })
         })
     })

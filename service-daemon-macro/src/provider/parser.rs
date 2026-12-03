@@ -13,6 +13,7 @@
 //!   `#[provider(NamedPipeConnect(r"\\.\pipe\peer-api"), eager = true)]`,
 //!   `#[provider(LocalIpcListen("myapp-api"))]`,
 //!   `#[provider(LocalIpcConnect("peer-api"), env = "PEER_IPC", eager = true)]`
+//! - **Secret value**: `#[provider(Secret("app_port"), env = "PORT")]`
 //! - **Default value**: `#[provider(8080)]`, `#[provider("mysql://localhost")]`,
 //!   `#[provider("mysql://localhost", env = "DB_URL")]`
 //!
@@ -36,6 +37,7 @@ const TEMPLATE_NAMES: &[&str] = &[
     "Queue",
     "BQueue",
     "BroadcastQueue",
+    "Secret",
     "Listen",
     "UnixListen",
     "UnixConnect",
@@ -52,9 +54,9 @@ fn is_template_name(ident: &Ident) -> bool {
 
 fn unknown_provider_attr_error(key: &Ident, include_head_keys: bool) -> syn::Error {
     let supported = if include_head_keys {
-        "default, template, env, secret, capacity, eager"
+        "default, template, env, capacity, eager"
     } else {
-        "env, secret, capacity, eager"
+        "env, capacity, eager"
     };
     syn::Error::new(
         key.span(),
@@ -111,8 +113,6 @@ pub enum ProviderHead {
 pub struct ProviderNamedAttrs {
     /// Optional environment variable override (shared across all kinds).
     pub env: Option<StringTemplateArg>,
-    /// Optional UTF-8 file override under /run/secrets.
-    pub secret: Option<StringTemplateArg>,
     /// Optional capacity for queue-like templates.
     pub capacity: Option<usize>,
     /// Whether this provider should be initialized eagerly at daemon startup.
@@ -135,6 +135,32 @@ pub struct TemplateArg {
 pub enum StringTemplateArg {
     Literal(syn::LitStr),
     Path(syn::Path),
+}
+
+/// An endpoint has a normal default or reads a sensitive value from a file.
+pub enum EndpointArg<T> {
+    Plain(T),
+    Secret(StringTemplateArg),
+}
+
+impl<T: Parse> Parse for EndpointArg<T> {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        if input.peek(Ident)
+            && input.peek2(syn::token::Paren)
+            && input.fork().parse::<Ident>()? == "Secret"
+        {
+            let _: Ident = input.parse()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let file = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("Secret requires a single file name"));
+            }
+            Ok(Self::Secret(file))
+        } else {
+            input.parse().map(Self::Plain)
+        }
+    }
 }
 
 /// TCP listeners accept a port literal or the existing full address string.
@@ -284,7 +310,7 @@ fn parse_explicit_template_head(input: ParseStream) -> syn::Result<ProviderHead>
         return Err(syn::Error::new(
             name.span(),
             format!(
-                "Unknown provider template '{}'\n\n  = help: Supported templates: Notify, Event, Queue, BQueue, BroadcastQueue, Listen, UnixListen, UnixConnect, NamedPipeListen, NamedPipeConnect, LocalIpcListen, LocalIpcConnect\n",
+                "Unknown provider template '{}'\n\n  = help: Supported templates: Notify, Event, Queue, BQueue, BroadcastQueue, Secret, Listen, UnixListen, UnixConnect, NamedPipeListen, NamedPipeConnect, LocalIpcListen, LocalIpcConnect\n",
                 name
             ),
         ));
@@ -322,7 +348,7 @@ impl Parse for ProviderArgs {
         let head = if input.peek(Ident) {
             let ident: Ident = input.fork().parse()?;
 
-            if is_template_name(&ident) {
+            if is_template_name(&ident) && (ident != "Secret" || input.peek2(syn::token::Paren)) {
                 // Consume the identifier from the real stream
                 let name: Ident = input.parse()?;
                 parse_template_head(input, name)?
@@ -342,12 +368,13 @@ impl Parse for ProviderArgs {
                         default_value: Some(input.parse::<syn::Expr>()?),
                     },
                     "template" => parse_explicit_template_head(input)?,
-                    "env" | "secret" => {
-                        parse_value_source(input, &mut named, &key)?;
+                    "env" => {
+                        set_once(&mut named.env, &key, "env", input.parse()?)?;
                         ProviderHead::DefaultExpr {
                             default_value: None,
                         }
                     }
+                    "secret" => return Err(legacy_secret_attr_error(&key)),
                     "capacity" => {
                         let lit: syn::LitInt = input.parse()?;
                         set_once(
@@ -419,9 +446,8 @@ impl ProviderArgs {
             input.parse::<Token![=]>()?;
 
             match key.to_string().as_str() {
-                "env" | "secret" => {
-                    parse_value_source(input, &mut named, &key)?;
-                }
+                "env" => set_once(&mut named.env, &key, "env", input.parse()?)?,
+                "secret" => return Err(legacy_secret_attr_error(&key)),
                 "capacity" => {
                     let lit: syn::LitInt = input.parse()?;
                     set_once(
@@ -453,18 +479,11 @@ impl ProviderArgs {
     }
 }
 
-fn parse_value_source(
-    input: ParseStream,
-    named: &mut ProviderNamedAttrs,
-    key: &Ident,
-) -> syn::Result<()> {
-    let name = key.to_string();
-    let slot = if key == "secret" {
-        &mut named.secret
-    } else {
-        &mut named.env
-    };
-    set_once(slot, key, &name, input.parse::<StringTemplateArg>()?)
+fn legacy_secret_attr_error(key: &Ident) -> syn::Error {
+    syn::Error::new(
+        key.span(),
+        "provider attribute `secret = ...` was replaced by `Secret(\"file\")` for value providers or a nested argument such as `Listen(Secret(\"file\"))` for endpoint providers",
+    )
 }
 
 #[cfg(test)]
@@ -473,45 +492,50 @@ mod tests {
     use quote::quote;
 
     #[test]
-    fn parses_secret_with_or_without_a_default() {
-        for (input, has_default) in [
-            (quote!(secret = SECRET_FILE, env = "PORT"), false),
-            (quote!(env = "PORT", secret = SECRET_FILE), false),
-            (quote!(8080, secret = SECRET_FILE, env = "PORT"), true),
-            (
-                quote!(default = 8080, env = "PORT", secret = SECRET_FILE),
-                true,
-            ),
+    fn parses_secret_template_and_rejects_legacy_attributes() {
+        let args = parse_args(quote!(Secret(SECRET_FILE), env = "PORT")).unwrap();
+        assert!(matches!(
+            args.head,
+            ProviderHead::BuiltinTemplate { name, arg: Some(arg) }
+                if name == "Secret" && arg.tokens.to_string() == "SECRET_FILE"
+        ));
+        assert_eq!(args.named.env.unwrap().value(), "PORT");
+
+        for input in [quote!(Secret::new(8080)), quote!(default = Secret(8080))] {
+            assert!(matches!(
+                parse_args(input).unwrap().head,
+                ProviderHead::DefaultExpr {
+                    default_value: Some(_)
+                }
+            ));
+        }
+
+        for input in [
+            quote!(secret = "old", env = "PORT"),
+            quote!(8080, secret = "old"),
+            quote!(Listen(0), secret = "old"),
         ] {
-            let args = parse_args(input).unwrap();
-            assert!(matches!(
-                args.head,
-                ProviderHead::DefaultExpr { default_value } if default_value.is_some() == has_default
-            ));
-            assert!(matches!(
-                args.named.secret,
-                Some(StringTemplateArg::Path(path)) if path.is_ident("SECRET_FILE")
-            ));
-            assert_eq!(args.named.env.unwrap().value(), "PORT");
+            assert!(
+                parse_args(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("was replaced")
+            );
         }
     }
 
     #[test]
-    fn parses_template_secret_and_rejects_invalid_arguments() {
-        let args = parse_args(quote!(Listen(8080), secret = "app_port")).unwrap();
-        assert!(
-            matches!(args.head, ProviderHead::BuiltinTemplate { name, .. } if name == "Listen")
-        );
-        assert_eq!(args.named.secret.unwrap().value(), "app_port");
-
-        let error = parse_args(quote!(secret = "first", secret = "second")).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("duplicate provider attribute `secret`")
-        );
-        assert!(parse_args(quote!(secret = 8080)).is_err());
-        assert!(parse_args(quote!(secret = make_name())).is_err());
+    fn endpoint_accepts_secret_source_or_existing_endpoint_value() {
+        assert!(matches!(
+            syn::parse2::<EndpointArg<ListenArg>>(quote!(Secret("bind_addr"))).unwrap(),
+            EndpointArg::Secret(file) if file.value() == "bind_addr"
+        ));
+        assert!(matches!(
+            syn::parse2::<EndpointArg<StringTemplateArg>>(quote!(Secret)).unwrap(),
+            EndpointArg::Plain(StringTemplateArg::Path(path)) if path.is_ident("Secret")
+        ));
+        assert!(syn::parse2::<EndpointArg<ListenArg>>(quote!(Secret(8080))).is_err());
+        assert!(syn::parse2::<EndpointArg<ListenArg>>(quote!(Secret("one", "two"))).is_err());
     }
 
     #[test]

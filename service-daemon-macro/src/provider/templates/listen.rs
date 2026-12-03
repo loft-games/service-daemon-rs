@@ -4,9 +4,9 @@ use proc_macro::TokenStream;
 use quote::quote;
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::ProviderNamedAttrs;
+use super::super::parser::{EndpointArg, ListenArg, ProviderNamedAttrs};
 use super::context::has_clone_derive;
-use super::{endpoint_display, endpoint_expr, endpoint_io_display};
+use super::{EndpointStorage, endpoint_display, endpoint_expr, endpoint_io_display};
 
 /// Generates a Listen (TCP Listener) provider with kernel-level FD cloning.
 ///
@@ -31,7 +31,7 @@ pub(in crate::provider) fn generate_listen_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    addr: &syn::LitStr,
+    addr: &EndpointArg<ListenArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -44,7 +44,23 @@ pub(in crate::provider) fn generate_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    let addr_expr = endpoint_expr(named, quote! { #addr.to_owned() });
+    let addr_expr = endpoint_expr(addr, named, |addr| {
+        let addr = &addr.0;
+        quote! { #addr.to_owned() }
+    });
+    let storage = EndpointStorage::new(addr);
+    let listener_type = storage.ty(quote! { std::sync::Arc<std::net::TcpListener> });
+    let listener_value = storage.wrap(quote! { std::sync::Arc::new(listener) });
+    let listener = storage.borrow(quote! { self.0 });
+    let format_listener = storage.format(
+        quote! { self.0 },
+        quote! {
+            match self.0.local_addr() {
+                Ok(addr) => write!(f, "{}", addr),
+                Err(_) => write!(f, "<unresolved>"),
+            }
+        },
+    );
 
     let display_addr = endpoint_display(quote! { addr });
     let display_error = endpoint_io_display(quote! { e });
@@ -80,11 +96,11 @@ pub(in crate::provider) fn generate_listen_template(
     let expanded = quote! {
         #(#attrs)*
         #clone_derive
-        #vis struct #struct_name(pub std::sync::Arc<std::net::TcpListener>);
+        #vis struct #struct_name(pub #listener_type);
 
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (addr, from_secret) = #addr_expr;
+                let (addr, sensitive) = #addr_expr;
                 let addr = addr.trim();
                 let addr = if !addr.is_empty() && addr.bytes().all(|byte| byte.is_ascii_digit()) {
                     let port = addr.parse::<u16>().map_err(|_| {
@@ -117,23 +133,20 @@ pub(in crate::provider) fn generate_listen_template(
                         #struct_name_str, #display_addr, #display_error
                     ))
                 })?;
-                Ok(Self(std::sync::Arc::new(listener)))
+                Ok(Self(#listener_value))
             }
         }
 
         impl std::ops::Deref for #struct_name {
             type Target = std::net::TcpListener;
             fn deref(&self) -> &std::net::TcpListener {
-                &self.0
+                #listener
             }
         }
 
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                match self.0.local_addr() {
-                    Ok(addr) => write!(f, "{}", addr),
-                    Err(_) => write!(f, "<unresolved>"),
-                }
+                #format_listener
             }
         }
 
@@ -146,14 +159,14 @@ pub(in crate::provider) fn generate_listen_template(
             /// allowing multiple services or reload generations to share the same
             /// physical listening port concurrently.
             pub fn get(&self) -> std::io::Result<service_daemon::__private::tokio::net::TcpListener> {
-                let cloned = self.0.try_clone()?;
+                let cloned = #listener.try_clone()?;
                 cloned.set_nonblocking(true)?;
                 service_daemon::__private::tokio::net::TcpListener::from_std(cloned)
             }
 
             /// Returns the local address this listener is bound to.
             pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
-                self.0.local_addr()
+                #listener.local_addr()
             }
         }
     };

@@ -4,9 +4,9 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
-use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
+use super::super::parser::{EndpointArg, ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::{endpoint_display, endpoint_expr, endpoint_io_display};
+use super::{EndpointStorage, endpoint_display, endpoint_expr, endpoint_io_display};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -34,7 +34,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    addr: &StringTemplateArg,
+    addr: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -44,11 +44,27 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         quote! { #[derive(Clone)] }
     };
 
-    let name_expr = endpoint_expr(named, addr.to_owned_expr());
+    let name_expr = endpoint_expr(addr, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(addr);
+    let name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let name_value = storage.wrap(quote! { std::sync::Arc::new(name) });
+    let name_ref = storage.borrow(quote! { self.name });
+    let format_name = storage.format(
+        quote! { self.name },
+        quote! {
+            write!(f, "{}", self.name)
+        },
+    );
     let display_name = endpoint_display(quote! { name });
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeListen");
     let display_error = endpoint_io_display(quote! { error });
     let state_name = format_ident!("__{}NamedPipeListenState", struct_name);
+    let state_type = storage.ty(quote! { std::sync::Arc<#state_name> });
+    let state_value = storage.wrap(quote! { std::sync::Arc::new(#state_name {
+        initial_server: service_daemon::__private::tokio::sync::Mutex::new(Some(first_server)),
+        accepted_rx: service_daemon::__private::tokio::sync::Mutex::new(None),
+    }) });
+    let state = storage.borrow(quote! { self.state });
 
     let type_tokens = quote! { #struct_name };
     let windows_cfg = [quote! { #[cfg(windows)] }];
@@ -107,15 +123,15 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
-            state: std::sync::Arc<#state_name>,
+            name: #name_type,
+            state: #state_type,
             max_instances: Option<usize>,
         }
 
         #[cfg(windows)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -124,22 +140,19 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         #[cfg(windows)]
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_local_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_local_name(&name, sensitive)?;
                 let first_server = Self::create_server_instance(&name, true).map_err(|error| {
-                    Self::classify_server_create_error(&name, from_secret, true, error)
+                    Self::classify_server_create_error(&name, sensitive, true, error)
                 })?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    state: std::sync::Arc::new(#state_name {
-                        initial_server: service_daemon::__private::tokio::sync::Mutex::new(Some(first_server)),
-                        accepted_rx: service_daemon::__private::tokio::sync::Mutex::new(None),
-                    }),
+                    name: #name_value,
+                    state: #state_value,
                     max_instances: None,
                 })
             }
 
-            fn validate_local_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
+            fn validate_local_name(name: &str, sensitive: bool) -> std::result::Result<(), service_daemon::ProviderError> {
                 const LOCAL_PIPE_PREFIX: &str = "\\\\.\\pipe\\";
                 match name.strip_prefix(LOCAL_PIPE_PREFIX) {
                     Some(suffix) if !suffix.is_empty() => Ok(()),
@@ -177,7 +190,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
 
             fn classify_server_create_error(
                 name: &str,
-                from_secret: bool,
+                sensitive: bool,
                 is_first_instance: bool,
                 error: std::io::Error,
             ) -> service_daemon::ProviderError {
@@ -201,13 +214,13 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
             }
 
             async fn start_accept_manager_if_needed(&self) -> std::io::Result<()> {
-                let mut accepted_rx = self.state.accepted_rx.lock().await;
+                let mut accepted_rx = #state.accepted_rx.lock().await;
                 if accepted_rx.is_some() {
                     return Ok(());
                 }
 
                 let first_server = {
-                    let mut initial_server = self.state.initial_server.lock().await;
+                    let mut initial_server = #state.initial_server.lock().await;
                     initial_server.take().ok_or_else(|| {
                         std::io::Error::other("named pipe listener lost its initial server instance")
                     })?
@@ -216,7 +229,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
                 let (accepted_tx, receiver) = service_daemon::__private::tokio::sync::mpsc::channel(1);
                 *accepted_rx = Some(receiver);
 
-                let name = std::sync::Arc::clone(&self.name);
+                let name = std::sync::Arc::clone(#name_ref);
                 let max_instances = self.max_instances;
                 service_daemon::__private::tokio::spawn(async move {
                     Self::run_accept_manager(name, first_server, max_instances, accepted_tx).await;
@@ -308,7 +321,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
             ) -> std::io::Result<service_daemon::__private::tokio::net::windows::named_pipe::NamedPipeServer> {
                 self.start_accept_manager_if_needed().await?;
 
-                let mut accepted_rx = self.state.accepted_rx.lock().await;
+                let mut accepted_rx = #state.accepted_rx.lock().await;
                 let receiver = accepted_rx.as_mut().ok_or_else(|| {
                     std::io::Error::other("named pipe listener manager did not start")
                 })?;
@@ -325,7 +338,7 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
 
             /// Returns the configured local named pipe path.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
 
             #[cfg(test)]
@@ -333,20 +346,17 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
             fn try_new_with_max_instances_for_test(
                 max_instances: usize,
             ) -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_local_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_local_name(&name, sensitive)?;
                 let first_server = Self::create_server_instance_with_max_instances(
                     &name,
                     true,
                     Some(max_instances),
                 )
-                .map_err(|error| Self::classify_server_create_error(&name, from_secret, true, error))?;
+                .map_err(|error| Self::classify_server_create_error(&name, sensitive, true, error))?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
-                    state: std::sync::Arc::new(#state_name {
-                        initial_server: service_daemon::__private::tokio::sync::Mutex::new(Some(first_server)),
-                        accepted_rx: service_daemon::__private::tokio::sync::Mutex::new(None),
-                    }),
+                    name: #name_value,
+                    state: #state_value,
                     max_instances: Some(max_instances),
                 })
             }
@@ -361,7 +371,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
     struct_name: &syn::Ident,
     vis: &syn::Visibility,
     attrs: &[syn::Attribute],
-    addr: &StringTemplateArg,
+    addr: &EndpointArg<StringTemplateArg>,
     named: &ProviderNamedAttrs,
 ) -> TokenStream {
     let struct_name_str = struct_name.to_string();
@@ -371,7 +381,17 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         quote! { #[derive(Clone)] }
     };
 
-    let name_expr = endpoint_expr(named, addr.to_owned_expr());
+    let name_expr = endpoint_expr(addr, named, StringTemplateArg::to_owned_expr);
+    let storage = EndpointStorage::new(addr);
+    let name_type = storage.ty(quote! { std::sync::Arc<String> });
+    let name_value = storage.wrap(quote! { std::sync::Arc::new(name) });
+    let name_ref = storage.borrow(quote! { self.name });
+    let format_name = storage.format(
+        quote! { self.name },
+        quote! {
+            write!(f, "{}", self.name)
+        },
+    );
     let display_name = endpoint_display(quote! { name });
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeConnect");
 
@@ -413,13 +433,13 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         #(#attrs)*
         #clone_derive
         #vis struct #struct_name {
-            name: std::sync::Arc<String>,
+            name: #name_type,
         }
 
         #[cfg(windows)]
         impl std::fmt::Display for #struct_name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                write!(f, "{}", self.name)
+                #format_name
             }
         }
 
@@ -428,14 +448,14 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         #[cfg(windows)]
         impl #struct_name {
             pub async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let (name, from_secret) = #name_expr;
-                Self::validate_local_name(&name, from_secret)?;
+                let (name, sensitive) = #name_expr;
+                Self::validate_local_name(&name, sensitive)?;
                 Ok(Self {
-                    name: std::sync::Arc::new(name),
+                    name: #name_value,
                 })
             }
 
-            fn validate_local_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
+            fn validate_local_name(name: &str, sensitive: bool) -> std::result::Result<(), service_daemon::ProviderError> {
                 const LOCAL_PIPE_PREFIX: &str = "\\\\.\\pipe\\";
                 match name.strip_prefix(LOCAL_PIPE_PREFIX) {
                     Some(suffix) if !suffix.is_empty() => Ok(()),
@@ -489,7 +509,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
             async fn connect_raw(
                 &self,
             ) -> std::io::Result<service_daemon::__private::tokio::net::windows::named_pipe::NamedPipeClient> {
-                Self::open_client_with_busy_retry(&self.name).await
+                Self::open_client_with_busy_retry(#name_ref).await
             }
 
             /// Open a fresh connection as a platform-neutral local IPC stream.
@@ -501,7 +521,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
 
             /// Returns the configured local named pipe path.
             pub fn name(&self) -> &str {
-                &self.name
+                #name_ref
             }
         }
     };
@@ -520,7 +540,12 @@ mod tests {
             proc_macro2::Span::call_site(),
         ));
 
-        let expr = endpoint_expr(&ProviderNamedAttrs::default(), addr.to_owned_expr()).to_string();
+        let expr = endpoint_expr(
+            &EndpointArg::Plain(addr),
+            &ProviderNamedAttrs::default(),
+            StringTemplateArg::to_owned_expr,
+        )
+        .to_string();
 
         assert!(expr.ends_with(", false)"));
         assert!(expr.contains(r#"("\\\\.\\pipe\\default") . to_owned ()"#));
@@ -538,11 +563,12 @@ mod tests {
         ));
 
         let expr = endpoint_expr(
+            &EndpointArg::Plain(addr),
             &ProviderNamedAttrs {
                 env: Some(env),
                 ..Default::default()
             },
-            addr.to_owned_expr(),
+            StringTemplateArg::to_owned_expr,
         )
         .to_string();
 
