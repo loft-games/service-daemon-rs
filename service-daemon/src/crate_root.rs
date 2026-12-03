@@ -72,6 +72,8 @@ pub mod __private {
     pub use crate::ProviderDependencyWatchSet;
     pub use crate::core::context::{__resolve_service_handle, current_cancellation_token};
     pub use crate::core::di::ProviderDefinition;
+    #[cfg(unix)]
+    pub use crate::core::ipc::unix_local_ipc_runtime_dir;
     pub use crate::core::managed_state::{
         StateManager, TrackedMutex as Mutex, TrackedNotify, TrackedRwLock as RwLock, TrackedSender,
     };

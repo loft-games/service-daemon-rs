@@ -77,7 +77,7 @@ fn run_case_with_stderr(case: &str, env: Option<&str>) -> String {
         .env(CASE, case)
         .env_remove(ENV);
     if case == "endpoint-secret-local-ipc-stale" {
-        command.env("XDG_RUNTIME_DIR", "/run/secrets");
+        command.env("XDG_RUNTIME_DIR", "/run/secrets/sd-test-runtime");
     }
     if let Some(env) = env {
         command.env(ENV, env);
@@ -137,8 +137,13 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     fs::remove_file(socket).unwrap();
 
     let logical_name = "ipc-fixture-45a1f1";
-    let dir = file.with_file_name("service-daemon-rs");
-    fs::create_dir_all(&dir).unwrap();
+    use std::os::unix::fs::DirBuilderExt;
+    let runtime = file.with_file_name("sd-test-runtime");
+    let dir = runtime.join("service-daemon-rs");
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(&runtime).unwrap();
+    builder.create(&dir).unwrap();
     let socket = dir.join(format!("{logical_name}.sock"));
     drop(UnixListener::bind(&socket).unwrap());
     fs::write(&file, logical_name).unwrap();
@@ -147,6 +152,8 @@ fn endpoint_secret_is_redacted_in_errors_and_traces() {
     assert!(stderr.contains(REDACTED));
     assert!(!stderr.contains(logical_name));
     fs::remove_file(socket).unwrap();
+    fs::remove_dir(dir).unwrap();
+    fs::remove_dir(runtime).unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap().to_string();

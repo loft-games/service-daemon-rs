@@ -13,16 +13,10 @@ const ERROR_PIPE_BUSY: i32 = 231;
 fn unix_socket_path_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
     quote! {
         fn unix_socket_path(name: &str) -> std::result::Result<std::path::PathBuf, service_daemon::ProviderError> {
-            let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
-                .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let dir = base_dir.join("service-daemon-rs");
-            std::fs::create_dir_all(&dir).map_err(|error| {
+            let dir = service_daemon::__private::unix_local_ipc_runtime_dir().map_err(|error| {
                 service_daemon::ProviderError::Fatal(format!(
-                    "Provider '{}' failed to create local IPC runtime directory '{}': {}",
+                    "Provider '{}' failed to prepare local IPC runtime directory: {}",
                     #struct_name_str,
-                    dir.display(),
                     error
                 ))
             })?;
@@ -226,6 +220,16 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                         }
                         _ => service_daemon::ProviderError::Fatal(msg),
                     }
+                })?;
+                const SOCKET_MODE: u32 = 0o600;
+                std::fs::set_permissions(
+                    &path,
+                    <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(SOCKET_MODE),
+                ).map_err(|e| {
+                    service_daemon::ProviderError::Fatal(format!(
+                        "Provider '{}' failed to set permissions for local IPC Unix socket '{}': {}",
+                        #struct_name_str, #display_path, #display_unix_error
+                    ))
                 })?;
                 listener.set_nonblocking(true).map_err(|e| {
                     service_daemon::ProviderError::Fatal(format!(

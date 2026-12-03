@@ -216,11 +216,12 @@ macro expansion if they are empty or contain anything outside ASCII letters,
 digits, `.`, `_`, and `-`. Environment overrides are checked during provider
 initialization and produce `ProviderError::Fatal` when invalid.
 
-On Unix, the provider creates the `service-daemon-rs` runtime directory under
-`XDG_RUNTIME_DIR` or, when that is unavailable, under `std::env::temp_dir()`.
-Listener startup then follows the `UnixListen` stale-socket cleanup and
-live-process refusal strategy, while connector startup only resolves the logical
-name and platform endpoint.
+On Unix, the provider verifies and uses a private socket directory under
+`XDG_RUNTIME_DIR`, with a per-user fallback under `std::env::temp_dir()`.
+Invalid directory ownership, permissions, or symlinks cause a fatal
+initialization error. Listener startup follows the `UnixListen` stale-socket
+cleanup and live-process refusal strategy. Connector startup resolves the
+logical name and verifies the socket directory.
 
 On Windows, the provider maps the logical name to
 `\\.\pipe\service-daemon-rs-<name>`. Listener startup follows the

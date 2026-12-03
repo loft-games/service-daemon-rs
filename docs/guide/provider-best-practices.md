@@ -463,11 +463,20 @@ and environment-provided names are validated at provider initialization. If
 logical name; it does not provide a raw Unix socket path or named pipe path.
 
 On Unix, the logical name maps to
-`$XDG_RUNTIME_DIR/service-daemon-rs/<name>.sock`, falling back to
-`std::env::temp_dir()/service-daemon-rs/<name>.sock` when `XDG_RUNTIME_DIR` is
-missing. The provider creates that directory, then reuses the Unix socket stale
-cleanup and live-process refusal behavior for listeners. Connectors resolve the
-mapped path and dial only when `connect().await?` is called.
+`$XDG_RUNTIME_DIR/service-daemon-rs/<name>.sock`. If `XDG_RUNTIME_DIR` is
+unset or empty, it maps to `std::env::temp_dir()/sd-rs-<effective-uid>/<name>.sock`.
+The runtime directory must be absolute. The provider verifies the directory
+chain, and the socket directory must be a real directory owned by the service
+user with mode `0700`. A configured `XDG_RUNTIME_DIR` must also meet that
+ownership and mode requirement. An unsafe directory fails initialization.
+Listeners create sockets with mode `0600` and keep the stale-socket cleanup
+and live-process refusal behavior. Connectors dial on `connect().await?`.
+
+When upgrading deployments that use the old temporary socket path, upgrade
+listeners and connectors together or configure the same private
+`XDG_RUNTIME_DIR` for both. If the configured runtime directory already
+contains a trusted `service-daemon-rs` directory with a broader mode, stop
+both processes and restrict that directory to `0700` before restarting.
 
 On Windows, the logical name maps to
 `\\.\pipe\service-daemon-rs-<name>` and reuses the named-pipe local-only,

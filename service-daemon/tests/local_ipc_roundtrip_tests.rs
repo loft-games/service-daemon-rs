@@ -83,6 +83,8 @@ mod unix_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unix_local_ipc_listen_connect_roundtrip() {
+        use std::os::unix::fs::PermissionsExt;
+
         crate::provider_context::run(async move {
             let _env_lock = ENV_VAR_LOCK.lock().await;
             let (_env_var, logical_name) = set_local_ipc_name(ROUNDTRIP_ENV_VAR);
@@ -91,6 +93,14 @@ mod unix_tests {
                 .await
                 .expect("UnixRoundtripServer resolve failed");
             assert_eq!(server.name(), logical_name);
+            let path = service_daemon::__private::unix_local_ipc_runtime_dir()
+                .unwrap()
+                .join(format!("{logical_name}.sock"));
+            let mode = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
 
             let server_task = tokio::spawn(async move {
                 let mut stream = server
