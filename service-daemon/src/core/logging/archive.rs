@@ -3,6 +3,7 @@ use super::{
     file_config::FileLogConfig,
     rotation::{active_date, pending_fragment, save_json, sync_directory},
 };
+use self::input::{FileIdentity, InputDirectory, SourceBytes};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use jiff::{
     ZonedDateTime,
@@ -16,7 +17,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -109,6 +110,20 @@ struct Source {
     gzip: bool,
     length: u64,
     modified: SystemTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<FileIdentity>,
+}
+impl Source {
+    fn open(&self, directory: &InputDirectory) -> io::Result<(File, FileIdentity)> {
+        let (file, metadata, identity) = directory.open(&self.name)?;
+        if metadata.len() != self.length
+            || metadata.modified()? != self.modified
+            || self.identity.is_some_and(|expected| expected != identity)
+        {
+            return Err(io::Error::other("archive input identity changed"));
+        }
+        Ok((file, identity))
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Cursor {
@@ -274,6 +289,7 @@ struct Job {
     manifest: Manifest,
     path: PathBuf,
     directory: PathBuf,
+    inputs: Arc<InputDirectory>,
     cursor: Cursor,
     reader: Option<Reader>,
     encoder: Option<GzEncoder<HashedWriter>>,
@@ -284,7 +300,7 @@ struct Job {
     waiting: bool,
 }
 impl Job {
-    fn load(directory: &Path, path: PathBuf) -> io::Result<Self> {
+    fn load(store: &ArchiveStore, path: PathBuf) -> io::Result<Self> {
         let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
         manifest.validate()?;
         if path.file_stem().and_then(|name| name.to_str()) != Some(&manifest.id) {
@@ -334,7 +350,8 @@ impl Job {
         Ok(Self {
             manifest,
             path,
-            directory: directory.into(),
+            directory: store.directory.clone(),
+            inputs: Arc::clone(&store.inputs),
             cursor,
             reader: None,
             encoder: None,
@@ -506,18 +523,16 @@ impl Job {
         self.recover_pending()?;
         if self.cleanup < self.manifest.cursor.source {
             let source = &self.manifest.sources[self.cleanup];
-            match fs::metadata(self.directory.join(&source.name)) {
-                Ok(meta) => {
-                    if meta.len() != source.length || meta.modified()? != source.modified {
-                        return Err(io::Error::other("archive input changed before cleanup"));
-                    }
-                    fs::remove_file(self.directory.join(&source.name))?;
-                }
+            // A directory writable by other users cannot safely support the
+            // identity check followed by unlink on Unix.
+            self.inputs.validate_permissions()?;
+            match source.open(&self.inputs) {
+                Ok((_file, _identity)) => self.inputs.remove(&source.name)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
-            let marker = self.directory.join(format!("{}.needs-repack", source.name));
-            match fs::remove_file(marker) {
+            let marker = format!("{}.needs-repack", source.name);
+            match self.inputs.remove(&marker) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -544,19 +559,22 @@ impl Job {
             return Ok(false);
         }
         if self.reader.is_none() {
-            let source = &self.manifest.sources[self.cursor.source];
-            let file = File::open(self.directory.join(&source.name))?;
-            let meta = file.metadata()?;
-            if meta.len() != source.length || meta.modified()? != source.modified {
-                return Err(io::Error::other("archive input identity changed"));
+            let source = &mut self.manifest.sources[self.cursor.source];
+            let (file, identity) = source.open(&self.inputs)?;
+            let bytes = SourceBytes(file.take(source.length));
+            let gzip = source.gzip;
+            if source.identity.is_none() {
+                // Capture a stable identity before resuming a pre-identity manifest.
+                source.identity = Some(identity);
+                self.persist()?;
             }
-            let stream: Box<dyn BufRead + Send> = if source.gzip {
+            let stream: Box<dyn BufRead + Send> = if gzip {
                 Box::new(BufReader::with_capacity(
                     BLOCK,
-                    MultiGzDecoder::new(BufReader::new(file)),
+                    MultiGzDecoder::new(BufReader::new(bytes)),
                 ))
             } else {
-                Box::new(BufReader::with_capacity(BLOCK, file))
+                Box::new(BufReader::with_capacity(BLOCK, bytes))
             };
             self.reader = Some(Reader {
                 stream,
@@ -641,6 +659,7 @@ struct Candidate {
 pub(super) struct ArchiveStore {
     config: FileLogConfig,
     directory: PathBuf,
+    inputs: Arc<InputDirectory>,
     transactions: PathBuf,
     jobs: [Option<Job>; 3],
     legacy_job: Option<legacy::LegacyJob>,
@@ -652,6 +671,7 @@ pub(super) struct ArchiveStore {
 impl ArchiveStore {
     pub(super) fn new(config: &FileLogConfig) -> io::Result<Self> {
         let directory = PathBuf::from(&config.directory);
+        let inputs = Arc::new(InputDirectory::new(&directory)?);
         let transactions = directory
             .join(".service-daemon-archive-v2")
             .join(hex(config.file_prefix.as_bytes()));
@@ -659,6 +679,7 @@ impl ArchiveStore {
         Ok(Self {
             config: config.clone(),
             directory,
+            inputs,
             transactions,
             jobs: [None, None, None],
             legacy_job: None,
@@ -735,19 +756,7 @@ impl ArchiveStore {
             order: (order, sequence),
         })
     }
-    fn create(&self, stage: Stage, date: String, candidates: &[Candidate]) -> io::Result<PathBuf> {
-        let sources = candidates
-            .iter()
-            .map(|item| {
-                let meta = fs::metadata(self.directory.join(&item.name))?;
-                Ok(Source {
-                    name: item.name.clone(),
-                    gzip: item.gzip,
-                    length: meta.len(),
-                    modified: meta.modified()?,
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+    fn create(&self, stage: Stage, date: String, sources: &[Source]) -> io::Result<PathBuf> {
         let id = uuid::Uuid::now_v7().to_string();
         let path = self.transactions.join(format!("{id}.json"));
         let level = match stage {
@@ -760,7 +769,7 @@ impl ArchiveStore {
             id,
             stage,
             date,
-            sources,
+            sources: sources.to_vec(),
             outputs: Vec::new(),
             cursor: Cursor::default(),
             pending: None,
@@ -780,6 +789,7 @@ impl ArchiveStore {
         Ok(path)
     }
     fn discover(&mut self, now: SystemTime) -> io::Result<()> {
+        self.inputs.validate_permissions()?;
         let (mut blocked, legacy_paths) =
             legacy::discover(&self.directory, &self.config.file_prefix)?;
         if self.legacy_job.is_none() {
@@ -911,7 +921,7 @@ impl ArchiveStore {
                     .get(path)
                     .is_none_or(|retry| Instant::now() >= *retry)
             {
-                let mut job = Job::load(&self.directory, path.clone())?;
+                let mut job = Job::load(self, path.clone())?;
                 if let Some(deadline) = self.scheduled.remove(path) {
                     job.wake = deadline;
                 }
@@ -926,7 +936,9 @@ impl ArchiveStore {
             if !entry.file_type()?.is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
             if claimed.contains(&name) || hidden.contains(&name) || blocked.contains(&name) {
                 continue;
             }
@@ -937,12 +949,21 @@ impl ArchiveStore {
                 {
                     continue;
                 }
-                candidates.push(candidate);
+                match self.inputs.select(&candidate, &entry) {
+                    Ok(source) => candidates.push((candidate, source)),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        blocked.insert(name);
+                    }
+                    Err(error) => {
+                        eprintln!("service-daemon archive input {name} retained: {error}");
+                        blocked.insert(name);
+                    }
+                }
             }
         }
-        candidates.sort_by_key(|item| (item.day, item.order.clone()));
+        candidates.sort_by_key(|(item, _)| (item.day, item.order.clone()));
         if self.jobs[0].is_none()
-            && let Some(item) = candidates.iter().find(|item| {
+            && let Some((item, source)) = candidates.iter().find(|(item, _)| {
                 item.stage == Stage::Fragment
                     && pending_fragment(&self.config)
                         .is_ok_and(|pending| pending.as_deref() != Some(&item.name))
@@ -951,15 +972,15 @@ impl ArchiveStore {
             let path = self.create(
                 Stage::Fragment,
                 item.day.to_string(),
-                std::slice::from_ref(item),
+                std::slice::from_ref(source),
             )?;
-            self.jobs[0] = Some(Job::load(&self.directory, path)?);
+            self.jobs[0] = Some(Job::load(self, path)?);
         }
         let local = ZonedDateTime::try_from(now).map_err(io::Error::other)?;
-        let mut days = BTreeMap::<Date, Vec<Candidate>>::new();
-        for item in &candidates {
+        let mut days = BTreeMap::<Date, Vec<Source>>::new();
+        for (item, source) in &candidates {
             if item.stage == Stage::Daily {
-                days.entry(item.day).or_default().push(item.clone());
+                days.entry(item.day).or_default().push(source.clone());
             }
         }
         if self.jobs[1].is_none() {
@@ -981,7 +1002,7 @@ impl ArchiveStore {
                         .any(|item| item.day == day)
                     || candidates
                         .iter()
-                        .any(|item| item.day == day && item.stage == Stage::Fragment)
+                        .any(|(item, _)| item.day == day && item.stage == Stage::Fragment)
                     || manifests.iter().any(|(_, manifest)| {
                         !manifest.cleaned
                             && manifest.stage <= Stage::Daily
@@ -992,20 +1013,20 @@ impl ArchiveStore {
                 }
                 let path = self.create(Stage::Daily, day.to_string(), &group)?;
                 if self.start_jitter(Stage::Daily).is_zero() {
-                    self.jobs[1] = Some(Job::load(&self.directory, path)?);
+                    self.jobs[1] = Some(Job::load(self, path)?);
                 } else {
                     self.request();
                 }
                 break;
             }
         }
-        let mut months = BTreeMap::<String, Vec<Candidate>>::new();
-        for item in &candidates {
+        let mut months = BTreeMap::<String, Vec<Source>>::new();
+        for (item, source) in &candidates {
             if item.stage == Stage::Monthly {
                 months
                     .entry(item.day.strftime("%Y-%m").to_string())
                     .or_default()
-                    .push(item.clone());
+                    .push(source.clone());
             }
         }
         if self.jobs[2].is_none() {
@@ -1019,7 +1040,7 @@ impl ArchiveStore {
                         .any(|item| item.day.strftime("%Y-%m").to_string() == month)
                     || month >= local.strftime("%Y-%m").to_string()
                     || active_day.is_some_and(|day| day.strftime("%Y-%m").to_string() == month)
-                    || candidates.iter().any(|item| {
+                    || candidates.iter().any(|(item, _)| {
                         item.day.strftime("%Y-%m").to_string() == month
                             && item.stage != Stage::Monthly
                     })
@@ -1031,7 +1052,7 @@ impl ArchiveStore {
                 }
                 let path = self.create(Stage::Monthly, month, &group)?;
                 if self.start_jitter(Stage::Monthly).is_zero() {
-                    self.jobs[2] = Some(Job::load(&self.directory, path)?);
+                    self.jobs[2] = Some(Job::load(self, path)?);
                 } else {
                     self.request();
                 }
@@ -1128,6 +1149,7 @@ impl ArchiveStore {
     }
 }
 
+mod input;
 mod legacy;
 
 #[cfg(test)]

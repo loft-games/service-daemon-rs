@@ -197,6 +197,9 @@ With the default prefix, files look like this:
 filenames without extensions stay extensionless. Late historical input creates
 additional daily batches or monthly volumes. Completed archives are not rewritten.
 
+Compression requires a protected log directory. See the
+[file logging deployment requirements](../development/security-deployment.md#file-logging).
+
 Back up the whole log directory, including `.latest.log.active.json` and
 `.service-daemon-archive-v2/`. They contain the deadlines and recovery state.
 Sources are kept until their output files have been published; a source spanning

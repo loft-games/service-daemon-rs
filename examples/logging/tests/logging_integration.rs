@@ -56,8 +56,9 @@ async fn wait_for_marker(directory: &Path, prefix: &str, marker: &str) -> anyhow
 #[tokio::test]
 async fn test_file_logging_initialization() -> anyhow::Result<()> {
     // Use a temp directory to avoid polluting the project
-    let temp_dir =
-        std::env::temp_dir().join(format!("service-daemon-log-test-{}", std::process::id()));
+    let temp_dir = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("service-daemon-log-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&temp_dir);
     std::fs::create_dir_all(&temp_dir)?;
 

@@ -46,8 +46,17 @@ a strong audit trail:
   tamper resistance are deployment responsibilities. The framework does not
   delete old archives by count or age.
 
-Each active file must have one program owner. Give separate processes distinct
-log directories or prefixes. External rotation and truncation are unsupported.
+Each active file must have one program owner. Give processes with different
+permissions separate log directories. Use distinct prefixes when trusted
+processes share a directory. External rotation and truncation are unsupported.
+
+For compression, use a log directory and parents that untrusted users cannot
+replace. On Unix, use a path without symbolic links and a log directory owned by
+the daemon user with group and other writes disabled. On Windows, set directory
+ACLs to restrict modification to the daemon and trusted operators, and use a
+path without reparse points. If directory validation fails at startup, the
+worker reports the failure and leaves rotated files uncompressed. Log writing
+and rotation continue.
 
 Back up the whole directory, including the active sidecar and
 `.service-daemon-archive-v2/`. These files hold deadlines and recovery state.

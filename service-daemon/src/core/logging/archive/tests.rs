@@ -6,7 +6,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory =
-            std::env::temp_dir().join(format!("sd-archive-v2-{}", uuid::Uuid::now_v7()));
+            std::env::temp_dir().canonicalize().unwrap().join(format!("sd-archive-v2-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&directory).unwrap();
         let mut config = FileLogConfig::new(directory.to_string_lossy(), "latest.log");
         config.archive.daily_start_jitter = Duration::ZERO;
@@ -57,6 +57,14 @@ fn read(path: &Path) -> Vec<u8> {
         .read_to_end(&mut bytes)
         .unwrap();
     bytes
+}
+fn select(store: &ArchiveStore, name: &str) -> Source {
+    let entry = fs::read_dir(&store.directory)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == name)
+        .unwrap();
+    store.inputs.select(&store.parse(name).unwrap(), &entry).unwrap()
 }
 fn drain(store: &mut ArchiveStore, clock: SystemTime) -> Vec<String> {
     let cancel = AtomicBool::new(false);
@@ -229,7 +237,7 @@ fn waiting_archives_do_not_block_ready_dates_or_months_and_expire_without_resamp
         fixture.gzip(unrelated, b"ready\n");
         let store = fixture.store();
         let path = store
-            .create(stage, date.into(), &[store.parse(first).unwrap()])
+            .create(stage, date.into(), &[select(&store, first)])
             .unwrap();
         let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         manifest.wait = Some(ArchiveWait {
@@ -262,7 +270,7 @@ fn pre_jitter_v2_transactions_adopt_persisted_start_delays_once() {
         .create(
             Stage::Daily,
             "2020-01-01".into(),
-            &[store.parse(name).unwrap()],
+            &[select(&store, name)],
         )
         .unwrap();
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -590,11 +598,11 @@ fn late_fragment_on_same_day_uses_new_daily_and_monthly_names_after_cleanup() {
 fn prepared_publication(fixture: &Fixture, published: bool) -> (PathBuf, PathBuf) {
     fixture.gzip("latest.daily.2020-01-01.1.log.gz", b"input\n");
     let store = fixture.store();
-    let candidate = store.parse("latest.daily.2020-01-01.1.log.gz").unwrap();
+    let candidate = select(&store, "latest.daily.2020-01-01.1.log.gz");
     let path = store
         .create(Stage::Monthly, "2020-01".into(), &[candidate])
         .unwrap();
-    let mut job = Job::load(&store.directory, path).unwrap();
+    let mut job = Job::load(&store, path).unwrap();
     let temporary = job.temporary();
     fixture.gzip(temporary.to_str().unwrap(), b"input\n");
     let bytes = fs::read(&temporary).unwrap();
@@ -812,7 +820,7 @@ fn damaged_transaction_quarantines_its_day_but_not_an_independent_day() {
     let store = fixture.store();
     let name = "latest.2020-01-01.log.gz";
     fixture.gzip(name, b"retained\n");
-    let candidate = store.parse(name).unwrap();
+    let candidate = select(&store, name);
     let path = store
         .create(Stage::Daily, "2020-01-01".into(), &[candidate])
         .unwrap();
@@ -852,7 +860,7 @@ fn temporary_write_failure_preserves_sources_and_is_retryable() {
         .create(
             Stage::Monthly,
             "2020-01".into(),
-            &[store.parse(name).unwrap()],
+            &[select(&store, name)],
         )
         .unwrap();
     fs::create_dir(path.with_extension("gz.tmp")).unwrap();
@@ -891,7 +899,7 @@ fn assert_retry_preserves_batch_order(stage: Stage) {
     fixture.gzip(first, b"first\n");
     let store = fixture.store();
     let path = store
-        .create(stage, date.into(), &[store.parse(first).unwrap()])
+        .create(stage, date.into(), &[select(&store, first)])
         .unwrap();
     fs::create_dir(path.with_extension("gz.tmp")).unwrap();
     let mut store = fixture.store();
@@ -1136,4 +1144,104 @@ fn incomplete_unpublished_legacy_output_is_retained_with_all_recovery_sources() 
     assert!(manifest.exists());
     assert!(temporary.exists());
     assert!(names.iter().all(|name| fixture.path(name).exists()));
+}
+
+#[test]
+fn archive_input_requires_the_recorded_file_identity() {
+    let fixture = Fixture::new();
+    let first = "latest.2020-01-01.1.log";
+    let second = "latest.2020-01-01.2.log";
+    fs::write(fixture.path(first), b"one\n").unwrap();
+    fs::write(fixture.path(second), b"two\n").unwrap();
+    let store = fixture.store();
+    let mut source = select(&store, first);
+    let other = select(&store, second);
+    assert_eq!(source.length, other.length);
+    source.modified = other.modified;
+    source.name = other.name;
+    assert_eq!(
+        source.open(&store.inputs).unwrap_err().to_string(),
+        "archive input identity changed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_input_rejects_symlinks_and_nonregular_files() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    fs::write(fixture.path("plain"), b"fixture\n").unwrap();
+    std::os::unix::fs::symlink("plain", fixture.path("linked")).unwrap();
+    fs::create_dir(fixture.path("directory")).unwrap();
+    for name in ["linked", "directory"] {
+        assert!(store.inputs.open(name).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            fixture.path("pipe"),
+            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        )
+        .unwrap();
+        assert!(store.inputs.open("pipe").is_err());
+    }
+    assert!(store.inputs.open("plain").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn archive_directory_rejects_symlink_ancestors_and_shared_write_access() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let fixture = Fixture::new();
+    let path = fixture.path("physical/log");
+    fs::create_dir_all(&path).unwrap();
+    symlink("physical", fixture.path("linked")).unwrap();
+    assert!(InputDirectory::new(&fixture.path("linked/log")).is_err());
+
+    assert!(InputDirectory::new(&path).is_ok());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(
+        InputDirectory::new(&path).err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn archive_input_reads_only_the_snapshot_length() {
+    let fixture = Fixture::new();
+    let name = "latest.2020-01-01.log";
+    let path = fixture.path(name);
+    fs::write(&path, b"one\n").unwrap();
+    let store = fixture.store();
+    let source = select(&store, name);
+    let (file, _) = source.open(&store.inputs).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"two\n")
+        .unwrap();
+    let mut bytes = Vec::new();
+    SourceBytes(file.take(source.length)).read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"one\n");
+}
+
+#[test]
+fn manifest_without_file_identity_is_updated_during_resume() {
+    let fixture = Fixture::new();
+    let name = "latest.2020-01-01.log";
+    fs::write(fixture.path(name), b"legacy input\n").unwrap();
+    let store = fixture.store();
+    let mut source = select(&store, name);
+    let expected = source.identity.take();
+    let path = store
+        .create(Stage::Fragment, "2020-01-01".into(), &[source])
+        .unwrap();
+    assert!(drain(&mut fixture.store(), now("2020-01-01")).is_empty());
+    let manifest: Manifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest.sources[0].identity, expected);
+    assert!(manifest.cleaned);
+    assert_eq!(read(&fixture.path("latest.2020-01-01.log.gz")), b"legacy input\n");
 }

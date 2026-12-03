@@ -24,7 +24,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let path =
-            std::env::temp_dir().join(format!("sd-logging-benchmark-{}", uuid::Uuid::now_v7()));
+            std::env::temp_dir().canonicalize().unwrap().join(format!("sd-logging-benchmark-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&path).unwrap();
         let mut config = FileLogConfig::new(path.to_string_lossy(), "latest.log");
         // Measure processing work, excluding deliberate scheduling delays.

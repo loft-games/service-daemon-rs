@@ -463,7 +463,7 @@ mod tests {
     }
     fn fixture() -> (TestDirectory, FileLogConfig) {
         let directory =
-            TestDirectory(std::env::temp_dir().join(format!("sd-worker-{}", uuid::Uuid::now_v7())));
+            TestDirectory(std::env::temp_dir().canonicalize().unwrap().join(format!("sd-worker-{}", uuid::Uuid::now_v7())));
         fs::create_dir_all(directory.path()).unwrap();
         let mut config = FileLogConfig::new(directory.path().to_string_lossy(), "latest.log");
         config.archive.daily_start_jitter = Duration::ZERO;
