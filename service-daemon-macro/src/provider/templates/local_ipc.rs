@@ -6,7 +6,7 @@ use quote::{format_ident, quote};
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
 use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::endpoint_expr;
+use super::{endpoint_display, endpoint_expr, endpoint_io_display};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -32,8 +32,9 @@ fn unix_socket_path_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
 }
 
 fn validate_logical_name_expr(struct_name_str: &str) -> proc_macro2::TokenStream {
+    let display_name = endpoint_display(quote! { name });
     quote! {
-        fn validate_logical_name(name: &str) -> std::result::Result<(), service_daemon::ProviderError> {
+        fn validate_logical_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
             if name.is_empty()
                 || !name.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
@@ -42,7 +43,7 @@ fn validate_logical_name_expr(struct_name_str: &str) -> proc_macro2::TokenStream
                 return Err(service_daemon::ProviderError::Fatal(format!(
                     "Provider '{}' requires a non-empty local IPC logical name containing only ASCII letters, digits, '.', '_', and '-', got '{}'",
                     #struct_name_str,
-                    name
+                    #display_name
                 )));
             }
             Ok(())
@@ -68,6 +69,13 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
     let validate_logical_name = validate_logical_name_expr(&struct_name_str);
     let unix_socket_path = unix_socket_path_expr(&struct_name_str);
     let state_name = format_ident!("__{}LocalIpcListenState", struct_name);
+    let display_name = endpoint_display(quote! { name });
+    let display_path = endpoint_display(quote! { path.display() });
+    let display_pipe = endpoint_display(quote! { pipe_name });
+    let display_metadata_error = endpoint_io_display(quote! { metadata_err });
+    let display_remove_error = endpoint_io_display(quote! { remove_err });
+    let display_unix_error = endpoint_io_display(quote! { e });
+    let display_windows_error = endpoint_io_display(quote! { error });
 
     let type_tokens = quote! { #struct_name };
 
@@ -140,8 +148,8 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #[cfg(unix)]
         impl #struct_name {
             fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_logical_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_logical_name(&name, from_secret)?;
                 let path = Self::unix_socket_path(&name)?;
                 let p = path.as_path();
                 match std::fs::symlink_metadata(p) {
@@ -150,7 +158,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                             Ok(_probe_stream) => {
                                 return Err(service_daemon::ProviderError::Fatal(format!(
                                     "Provider '{}': local IPC socket '{}' is held by another live process; refusing to bind",
-                                    #struct_name_str, path.display(),
+                                    #struct_name_str, #display_path,
                                 )));
                             }
                             Err(_probe_err) => {
@@ -160,7 +168,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                                         if !std::os::unix::fs::FileTypeExt::is_socket(&file_type) {
                                             return Err(service_daemon::ProviderError::Fatal(format!(
                                                 "Provider '{}': local IPC path '{}' exists but is not a Unix socket; refusing to remove",
-                                                #struct_name_str, path.display(),
+                                                #struct_name_str, #display_path,
                                             )));
                                         }
                                         true
@@ -173,7 +181,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                                     Err(metadata_err) => {
                                         return Err(service_daemon::ProviderError::Fatal(format!(
                                             "Provider '{}': failed to inspect existing local IPC socket path '{}': {} (kind={:?})",
-                                            #struct_name_str, path.display(), metadata_err, metadata_err.kind(),
+                                            #struct_name_str, #display_path, #display_metadata_error, metadata_err.kind(),
                                         )));
                                     }
                                 };
@@ -183,14 +191,14 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                                         if remove_err.kind() != std::io::ErrorKind::NotFound {
                                             return Err(service_daemon::ProviderError::Fatal(format!(
                                                 "Provider '{}': failed to remove stale local IPC socket '{}': {} (kind={:?})",
-                                                #struct_name_str, path.display(), remove_err, remove_err.kind(),
+                                                #struct_name_str, #display_path, #display_remove_error, remove_err.kind(),
                                             )));
                                         }
                                     }
                                     ::tracing::warn!(
                                         provider = #struct_name_str,
-                                        logical_name = %name,
-                                        path = %path.display(),
+                                        logical_name = %(#display_name),
+                                        path = %(#display_path),
                                         "Removed stale local IPC Unix socket file before binding"
                                     );
                                 }
@@ -201,14 +209,14 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                     Err(metadata_err) => {
                         return Err(service_daemon::ProviderError::Fatal(format!(
                             "Provider '{}': failed to inspect existing local IPC socket path '{}': {} (kind={:?})",
-                            #struct_name_str, path.display(), metadata_err, metadata_err.kind(),
+                            #struct_name_str, #display_path, #display_metadata_error, metadata_err.kind(),
                         )));
                     }
                 }
                 let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|e| {
                     let msg = format!(
                         "Provider '{}' failed to bind local IPC Unix socket '{}' for logical name '{}': {}",
-                        #struct_name_str, path.display(), name, e
+                        #struct_name_str, #display_path, #display_name, #display_unix_error
                     );
                     match e.kind() {
                         std::io::ErrorKind::AddrInUse
@@ -222,7 +230,7 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
                 listener.set_nonblocking(true).map_err(|e| {
                     service_daemon::ProviderError::Fatal(format!(
                         "Provider '{}' failed to set nonblocking for local IPC Unix socket '{}': {}",
-                        #struct_name_str, path.display(), e
+                        #struct_name_str, #display_path, #display_unix_error
                     ))
                 })?;
                 Ok(Self {
@@ -298,11 +306,11 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
         #[cfg(windows)]
         impl #struct_name {
             fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_logical_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_logical_name(&name, from_secret)?;
                 let pipe_name = Self::pipe_name(&name);
                 let first_server = Self::create_server_instance(&pipe_name, true).map_err(|error| {
-                    Self::classify_server_create_error(&name, &pipe_name, true, error)
+                    Self::classify_server_create_error(&name, &pipe_name, from_secret, true, error)
                 })?;
                 Ok(Self {
                     name: std::sync::Arc::new(name),
@@ -349,18 +357,19 @@ pub(in crate::provider) fn generate_local_ipc_listen_template(
             fn classify_server_create_error(
                 name: &str,
                 pipe_name: &str,
+                from_secret: bool,
                 is_first_instance: bool,
                 error: std::io::Error,
             ) -> service_daemon::ProviderError {
                 let msg = if is_first_instance {
                     format!(
                         "Provider '{}' failed to create first local IPC named pipe server instance '{}' for logical name '{}': {}",
-                        #struct_name_str, pipe_name, name, error
+                        #struct_name_str, #display_pipe, #display_name, #display_windows_error
                     )
                 } else {
                     format!(
                         "Provider '{}' failed to create next local IPC named pipe server instance '{}' for logical name '{}': {}",
-                        #struct_name_str, pipe_name, name, error
+                        #struct_name_str, #display_pipe, #display_name, #display_windows_error
                     )
                 };
                 match error.kind() {
@@ -589,8 +598,8 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #[cfg(unix)]
         impl #struct_name {
             async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_logical_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_logical_name(&name, from_secret)?;
                 let path = Self::unix_socket_path(&name)?;
                 Ok(Self {
                     name: std::sync::Arc::new(name),
@@ -637,8 +646,8 @@ pub(in crate::provider) fn generate_local_ipc_connect_template(
         #[cfg(windows)]
         impl #struct_name {
             async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_logical_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_logical_name(&name, from_secret)?;
                 let pipe_name = Self::pipe_name(&name);
                 Ok(Self {
                     name: std::sync::Arc::new(name),

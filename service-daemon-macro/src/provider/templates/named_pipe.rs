@@ -6,7 +6,7 @@ use quote::{format_ident, quote};
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
 use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::endpoint_expr;
+use super::{endpoint_display, endpoint_expr, endpoint_io_display};
 
 const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -45,7 +45,9 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
     };
 
     let name_expr = endpoint_expr(named, addr.to_owned_expr());
+    let display_name = endpoint_display(quote! { name });
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeListen");
+    let display_error = endpoint_io_display(quote! { error });
     let state_name = format_ident!("__{}NamedPipeListenState", struct_name);
 
     let type_tokens = quote! { #struct_name };
@@ -122,10 +124,10 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
         #[cfg(windows)]
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_local_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_local_name(&name, from_secret)?;
                 let first_server = Self::create_server_instance(&name, true).map_err(|error| {
-                    Self::classify_server_create_error(&name, true, error)
+                    Self::classify_server_create_error(&name, from_secret, true, error)
                 })?;
                 Ok(Self {
                     name: std::sync::Arc::new(name),
@@ -137,13 +139,13 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
                 })
             }
 
-            fn validate_local_name(name: &str) -> std::result::Result<(), service_daemon::ProviderError> {
+            fn validate_local_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
                 const LOCAL_PIPE_PREFIX: &str = "\\\\.\\pipe\\";
                 match name.strip_prefix(LOCAL_PIPE_PREFIX) {
                     Some(suffix) if !suffix.is_empty() => Ok(()),
                     _ => Err(service_daemon::ProviderError::Fatal(format!(
                         "Provider '{}' requires a local Windows named pipe path beginning with '{}', got '{}'",
-                        #struct_name_str, LOCAL_PIPE_PREFIX, name
+                        #struct_name_str, LOCAL_PIPE_PREFIX, #display_name
                     ))),
                 }
             }
@@ -175,18 +177,19 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
 
             fn classify_server_create_error(
                 name: &str,
+                from_secret: bool,
                 is_first_instance: bool,
                 error: std::io::Error,
             ) -> service_daemon::ProviderError {
                 let msg = if is_first_instance {
                     format!(
                         "Provider '{}' failed to create first Windows named pipe server instance '{}': {}",
-                        #struct_name_str, name, error
+                        #struct_name_str, #display_name, #display_error
                     )
                 } else {
                     format!(
                         "Provider '{}' failed to create next Windows named pipe server instance '{}': {}",
-                        #struct_name_str, name, error
+                        #struct_name_str, #display_name, #display_error
                     )
                 };
                 match error.kind() {
@@ -330,14 +333,14 @@ pub(in crate::provider) fn generate_named_pipe_listen_template(
             fn try_new_with_max_instances_for_test(
                 max_instances: usize,
             ) -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_local_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_local_name(&name, from_secret)?;
                 let first_server = Self::create_server_instance_with_max_instances(
                     &name,
                     true,
                     Some(max_instances),
                 )
-                .map_err(|error| Self::classify_server_create_error(&name, true, error))?;
+                .map_err(|error| Self::classify_server_create_error(&name, from_secret, true, error))?;
                 Ok(Self {
                     name: std::sync::Arc::new(name),
                     state: std::sync::Arc::new(#state_name {
@@ -369,6 +372,7 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
     };
 
     let name_expr = endpoint_expr(named, addr.to_owned_expr());
+    let display_name = endpoint_display(quote! { name });
     let compile_error_guard = windows_only_compile_error_guard("NamedPipeConnect");
 
     let type_tokens = quote! { #struct_name };
@@ -424,20 +428,20 @@ pub(in crate::provider) fn generate_named_pipe_connect_template(
         #[cfg(windows)]
         impl #struct_name {
             pub async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let name = #name_expr;
-                Self::validate_local_name(&name)?;
+                let (name, from_secret) = #name_expr;
+                Self::validate_local_name(&name, from_secret)?;
                 Ok(Self {
                     name: std::sync::Arc::new(name),
                 })
             }
 
-            fn validate_local_name(name: &str) -> std::result::Result<(), service_daemon::ProviderError> {
+            fn validate_local_name(name: &str, from_secret: bool) -> std::result::Result<(), service_daemon::ProviderError> {
                 const LOCAL_PIPE_PREFIX: &str = "\\\\.\\pipe\\";
                 match name.strip_prefix(LOCAL_PIPE_PREFIX) {
                     Some(suffix) if !suffix.is_empty() => Ok(()),
                     _ => Err(service_daemon::ProviderError::Fatal(format!(
                         "Provider '{}' requires a local Windows named pipe path beginning with '{}', got '{}'",
-                        #struct_name_str, LOCAL_PIPE_PREFIX, name
+                        #struct_name_str, LOCAL_PIPE_PREFIX, #display_name
                     ))),
                 }
             }
@@ -518,7 +522,8 @@ mod tests {
 
         let expr = endpoint_expr(&ProviderNamedAttrs::default(), addr.to_owned_expr()).to_string();
 
-        assert_eq!(expr, r#"("\\\\.\\pipe\\default") . to_owned ()"#);
+        assert!(expr.ends_with(", false)"));
+        assert!(expr.contains(r#"("\\\\.\\pipe\\default") . to_owned ()"#));
     }
 
     #[test]

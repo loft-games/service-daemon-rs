@@ -6,7 +6,7 @@ use quote::quote;
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
 use super::super::parser::ProviderNamedAttrs;
 use super::context::has_clone_derive;
-use super::endpoint_expr;
+use super::{endpoint_display, endpoint_expr, endpoint_io_display};
 
 /// Generates a Listen (TCP Listener) provider with kernel-level FD cloning.
 ///
@@ -46,6 +46,9 @@ pub(in crate::provider) fn generate_listen_template(
 
     let addr_expr = endpoint_expr(named, quote! { #addr.to_owned() });
 
+    let display_addr = endpoint_display(quote! { addr });
+    let display_error = endpoint_io_display(quote! { e });
+
     let type_tokens = quote! { #struct_name };
     let framework_init_fn = quote! {
         service_daemon::__private::init_fallible_with_source(
@@ -81,13 +84,13 @@ pub(in crate::provider) fn generate_listen_template(
 
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let addr = #addr_expr;
+                let (addr, from_secret) = #addr_expr;
                 let addr = addr.trim();
                 let addr = if !addr.is_empty() && addr.bytes().all(|byte| byte.is_ascii_digit()) {
                     let port = addr.parse::<u16>().map_err(|_| {
                         service_daemon::ProviderError::Fatal(format!(
                             "Provider '{}' Listen port '{}' must be in 0..=65535",
-                            #struct_name_str, addr
+                            #struct_name_str, #display_addr
                         ))
                     })?;
                     format!("0.0.0.0:{port}")
@@ -97,7 +100,7 @@ pub(in crate::provider) fn generate_listen_template(
                 let listener = std::net::TcpListener::bind(&addr).map_err(|e| {
                     let msg = format!(
                         "Provider '{}' failed to bind TCP port '{}': {}",
-                        #struct_name_str, addr, e
+                        #struct_name_str, #display_addr, #display_error
                     );
                     match e.kind() {
                         std::io::ErrorKind::AddrInUse
@@ -111,7 +114,7 @@ pub(in crate::provider) fn generate_listen_template(
                 listener.set_nonblocking(true).map_err(|e| {
                     service_daemon::ProviderError::Fatal(format!(
                         "Provider '{}' failed to set nonblocking for '{}': {}",
-                        #struct_name_str, addr, e
+                        #struct_name_str, #display_addr, #display_error
                     ))
                 })?;
                 Ok(Self(std::sync::Arc::new(listener)))

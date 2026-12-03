@@ -605,7 +605,7 @@ fn generate_default_impl(
         let parse_value = generate_env_value_parse(&info.inner_type);
         quote! {
             #value
-                .and_then(|raw_value| #parse_value.and_then(std::result::Result::ok))
+                .and_then(|(raw_value, _)| #parse_value.and_then(std::result::Result::ok))
                 .unwrap_or_else(|| #default_tokens)
         }
     } else {

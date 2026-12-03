@@ -52,6 +52,10 @@ invalid secret value follows those rules without consulting the environment.
 Other file errors, including invalid UTF-8, fail initialization. If you omit
 the default, a value from the secret file or environment is required.
 
+Built-in endpoint providers redact values read from secret files in
+initialization errors and logs, including retry history and daemon diagnostics.
+Environment overrides and defaults retain their endpoint details.
+
 ## 2. Prefer `#[provider] async fn` for custom resources
 
 For custom providers such as MQTT, Redis, or HTTP clients, use an `async fn` provider instead of changing the framework's built-in templates.

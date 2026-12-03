@@ -23,8 +23,22 @@ fn endpoint_expr(
         named,
         quote! { |error| service_daemon::ProviderError::Fatal(error.to_string()) },
     ) {
-        Some(value) => quote! { #value.unwrap_or_else(|| #fallback) },
-        None => fallback,
+        Some(value) => quote! { #value.unwrap_or_else(|| (#fallback, false)) },
+        None => quote! { (#fallback, false) },
+    }
+}
+
+// Redact both the selected endpoint and strings derived from it, such as socket paths.
+fn endpoint_display(value: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {
+        if from_secret { "<redacted secret>".to_owned() } else { (#value).to_string() }
+    }
+}
+
+// I/O errors can contain arbitrary text. Keep only the error kind for secret endpoints.
+fn endpoint_io_display(error: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    quote! {
+        if from_secret { format!("{:?}", #error.kind()) } else { #error.to_string() }
     }
 }
 

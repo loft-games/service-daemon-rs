@@ -6,7 +6,7 @@ use quote::quote;
 use super::super::impls::{HelperStyle, ProvidedImplConfig, generate_provided_impl};
 use super::super::parser::{ProviderNamedAttrs, StringTemplateArg};
 use super::context::has_clone_derive;
-use super::endpoint_expr;
+use super::{endpoint_display, endpoint_expr, endpoint_io_display};
 
 // ---------------------------------------------------------------------------
 // Shared helpers for path-based templates (UnixListen / UnixConnect)
@@ -63,6 +63,10 @@ pub(in crate::provider) fn generate_unix_listen_template(
 
     let addr_expr = endpoint_expr(named, addr.to_owned_expr());
     let compile_error_guard = unix_only_compile_error_guard("UnixListen");
+    let display_path = endpoint_display(quote! { path });
+    let display_metadata_error = endpoint_io_display(quote! { metadata_err });
+    let display_remove_error = endpoint_io_display(quote! { remove_err });
+    let display_error = endpoint_io_display(quote! { e });
 
     let type_tokens = quote! { #struct_name };
 
@@ -79,7 +83,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
                     Ok(_probe_stream) => {
                         return Err(service_daemon::ProviderError::Fatal(format!(
                             "Provider '{}': socket '{}' is held by another live process; refusing to bind",
-                            #struct_name_str, path,
+                            #struct_name_str, #display_path,
                         )));
                     }
                     Err(_probe_err) => {
@@ -89,7 +93,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
                                 if !std::os::unix::fs::FileTypeExt::is_socket(&file_type) {
                                     return Err(service_daemon::ProviderError::Fatal(format!(
                                         "Provider '{}': path '{}' exists but is not a Unix socket; refusing to remove",
-                                        #struct_name_str, path,
+                                        #struct_name_str, #display_path,
                                     )));
                                 }
                                 true
@@ -102,7 +106,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
                             Err(metadata_err) => {
                                 return Err(service_daemon::ProviderError::Fatal(format!(
                                     "Provider '{}': failed to inspect existing socket path '{}': {} (kind={:?})",
-                                    #struct_name_str, path, metadata_err, metadata_err.kind(),
+                                    #struct_name_str, #display_path, #display_metadata_error, metadata_err.kind(),
                                 )));
                             }
                         };
@@ -112,14 +116,14 @@ pub(in crate::provider) fn generate_unix_listen_template(
                                 if remove_err.kind() != std::io::ErrorKind::NotFound {
                                     return Err(service_daemon::ProviderError::Fatal(format!(
                                         "Provider '{}': failed to remove stale socket '{}': {} (kind={:?})",
-                                        #struct_name_str, path, remove_err, remove_err.kind(),
+                                        #struct_name_str, #display_path, #display_remove_error, remove_err.kind(),
                                     )));
                                 }
                             }
                             // Log stale socket cleanup for operator diagnostics.
                             ::tracing::warn!(
                                 provider = #struct_name_str,
-                                path = %path,
+                                path = %(#display_path),
                                 "Removed stale Unix socket file before binding"
                             );
                         }
@@ -130,7 +134,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
             Err(metadata_err) => {
                 return Err(service_daemon::ProviderError::Fatal(format!(
                     "Provider '{}': failed to inspect existing socket path '{}': {} (kind={:?})",
-                    #struct_name_str, path, metadata_err, metadata_err.kind(),
+                    #struct_name_str, #display_path, #display_metadata_error, metadata_err.kind(),
                 )));
             }
         }
@@ -142,7 +146,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         let listener = std::os::unix::net::UnixListener::bind(&path).map_err(|e| {
             let msg = format!(
                 "Provider '{}' failed to bind Unix socket '{}': {}",
-                #struct_name_str, path, e
+                #struct_name_str, #display_path, #display_error
             );
             match e.kind() {
                 std::io::ErrorKind::AddrInUse
@@ -156,7 +160,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         listener.set_nonblocking(true).map_err(|e| {
             service_daemon::ProviderError::Fatal(format!(
                 "Provider '{}' failed to set nonblocking for '{}': {}",
-                #struct_name_str, path, e
+                #struct_name_str, #display_path, #display_error
             ))
         })?;
     };
@@ -206,7 +210,7 @@ pub(in crate::provider) fn generate_unix_listen_template(
         #[cfg(unix)]
         impl #struct_name {
             pub fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let path = #addr_expr;
+                let (path, from_secret) = #addr_expr;
                 #bind_prelude
                 #bind_and_classify
                 Ok(Self(std::sync::Arc::new(listener)))
@@ -370,7 +374,7 @@ pub(in crate::provider) fn generate_unix_connect_template(
         #[cfg(unix)]
         impl #struct_name {
             pub async fn try_new() -> std::result::Result<Self, service_daemon::ProviderError> {
-                let path = #addr_expr;
+                let (path, _) = #addr_expr;
                 Ok(Self {
                     path: std::sync::Arc::new(std::path::PathBuf::from(path)),
                 })
