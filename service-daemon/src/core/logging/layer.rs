@@ -280,7 +280,7 @@ where
 
     (
         service_instance_id,
-        source_service_instance_id,
+        source_service_instance_id.filter(|id| !id.as_uuid().is_nil()),
         message_id,
         trigger_instance_id,
     )

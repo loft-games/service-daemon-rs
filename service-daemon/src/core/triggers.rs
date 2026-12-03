@@ -27,7 +27,7 @@ use tracing::warn;
 use tracing::{error, info};
 
 use crate::core::di::{Provided, WatchableProvided};
-use crate::core::managed_state::{TrackedNotify, TrackedSender};
+use crate::core::managed_state::{TopicReceiver, TrackedNotify, TrackedSender};
 #[cfg(feature = "cron")]
 use crate::models::ServiceError;
 use crate::models::policy::ScalingPolicy;
@@ -39,8 +39,8 @@ use crate::models::trigger::{TriggerHost, TriggerTransition};
 
 /// Signal-based trigger host.
 ///
-/// Listens on a `tokio::sync::Notify` and fires the handler each time the
-/// notify is triggered. Ideal for lightweight, payload-free events.
+/// Listens for notifications from a `TrackedNotify` and dispatches each
+/// accepted notification. Ideal for lightweight, payload-free events.
 ///
 /// # Aliases
 /// `TT::Notify`, `TT::Event`, `TT::Signal`, `TT::Custom`.
@@ -61,10 +61,7 @@ where
         target: &'a Arc<T>,
     ) -> BoxFuture<'a, TriggerTransition<Self::Payload>> {
         Box::pin(async move {
-            target.notified().await;
-            // Read the pre-generated (message_id, source_service_instance_id) from notify_waiters()
-            let identity = target.last_id();
-            TriggerTransition::Next((), identity)
+            TriggerTransition::Next((), Some(target.notified_with_identity().await))
         })
     }
 }
@@ -84,7 +81,7 @@ where
 /// `TT::Queue`, `TT::BQueue`, `TT::BroadcastQueue`.
 pub struct TopicHost {
     /// Type-erased broadcast receiver bridge, initialized in `setup()`.
-    /// Concrete type: `Arc<Mutex<broadcast::Receiver<P>>>`.
+    /// Concrete type: `Arc<Mutex<TopicReceiver<P>>>`.
     receiver: Box<dyn Any + Send + Sync>,
     /// `TypeId` of the concrete receiver captured at `setup()` time.
     /// Cross-checked against the per-call `P` in `handle_step()` so a macro
@@ -102,23 +99,23 @@ where
 
     fn setup(target: Arc<T>) -> BoxFuture<'static, Result<Self>> {
         Box::pin(async move {
-            let rx: Arc<Mutex<broadcast::Receiver<P>>> = Arc::new(Mutex::new(target.subscribe()));
+            let rx: Arc<Mutex<TopicReceiver<P>>> = Arc::new(Mutex::new(target.subscribe_topic()));
             Ok(TopicHost {
                 receiver: Box::new(rx),
-                receiver_type: TypeId::of::<Arc<Mutex<broadcast::Receiver<P>>>>(),
+                receiver_type: TypeId::of::<Arc<Mutex<TopicReceiver<P>>>>(),
             })
         })
     }
 
     fn handle_step<'a>(
         &'a mut self,
-        target: &'a Arc<T>,
+        _target: &'a Arc<T>,
     ) -> BoxFuture<'a, TriggerTransition<Self::Payload>> {
         Box::pin(async move {
             // Cross-check the setup-time `P` against the call-time `P`.
             // These must match because both are driven by the macro's generic
             // param; a mismatch would signal a framework bug (not user error).
-            let expected = TypeId::of::<Arc<Mutex<broadcast::Receiver<P>>>>();
+            let expected = TypeId::of::<Arc<Mutex<TopicReceiver<P>>>>();
             assert_eq!(
                 self.receiver_type, expected,
                 "TopicHost payload type mismatch (setup `P` differs from handle_step `P`); \
@@ -126,7 +123,7 @@ where
             );
 
             // Recover the concrete receiver type from the type-erased field.
-            let rx_bridge: &Arc<Mutex<broadcast::Receiver<P>>> = self
+            let rx_bridge: &Arc<Mutex<TopicReceiver<P>>> = self
                 .receiver
                 .downcast_ref()
                 .expect("TopicHost receiver type mismatch (internal bug)");
@@ -139,11 +136,7 @@ where
             let mut rx = rx_bridge.lock().await;
             loop {
                 match rx.recv().await {
-                    Ok(value) => {
-                        // Read the pre-generated (message_id, source_service_instance_id) from the TrackedSender
-                        let identity = target.last_id();
-                        return TriggerTransition::Next(value, identity);
-                    }
+                    Ok((payload, identity)) => return TriggerTransition::Next(payload, identity),
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         warn!(
                             skipped = n,
@@ -846,40 +839,109 @@ mod tests {
     where
         P: Clone + Send + Sync + 'static,
     {
-        let rx: Arc<Mutex<broadcast::Receiver<P>>> = Arc::new(Mutex::new(sender.subscribe()));
+        let rx: Arc<Mutex<TopicReceiver<P>>> = Arc::new(Mutex::new(sender.subscribe_topic()));
         TopicHost {
             receiver: Box::new(rx),
-            receiver_type: TypeId::of::<Arc<Mutex<broadcast::Receiver<P>>>>(),
+            receiver_type: TypeId::of::<Arc<Mutex<TopicReceiver<P>>>>(),
         }
     }
 
     #[tokio::test]
-    async fn topic_host_setup_handle_step_round_trips_broadcast_payload() -> Result<()> {
-        let capacity = NonZeroUsize::new(4).expect("capacity should be non-zero");
-        let target = Arc::new(TestQueueTarget::<String>::new(capacity));
-        let mut host =
-            <TopicHost as TriggerHost<TestQueueTarget<String>>>::setup(target.clone()).await?;
+    async fn topic_host_preserves_identity_across_fanout_and_buffered_sends() -> Result<()> {
+        use crate::core::context::{__run_service_scope, DaemonResources, ServiceIdentity};
+        use crate::models::ServiceInstanceId;
+        use tokio_util::sync::CancellationToken;
 
-        target
-            .send("topic payload".to_owned())
-            .expect("topic receiver should be subscribed");
+        let target = Arc::new(TestQueueTarget::<u32>::new(NonZeroUsize::new(4).unwrap()));
+        let mut first = TopicHost::setup(target.clone()).await?;
+        let mut second = TopicHost::setup(target.clone()).await?;
+        let mut raw = target.subscribe();
+        let cloned_sender = target.sender.clone();
 
-        let transition = tokio::time::timeout(
-            Duration::from_secs(1),
-            <TopicHost as TriggerHost<TestQueueTarget<String>>>::handle_step(&mut host, &target),
-        )
-        .await
-        .expect("TopicHost handle_step should receive the broadcast payload");
-
-        match transition {
-            TriggerTransition::Next(payload, identity) => {
-                assert_eq!(payload, "topic payload");
-                assert!(identity.is_some());
-            }
-            TriggerTransition::Reload(_, _) => panic!("TopicHost should not return Reload"),
-            TriggerTransition::Stop => panic!("TopicHost should not stop while queue is open"),
+        let mut expected = Vec::new();
+        for payload in 1..=2 {
+            let source = ServiceInstanceId::new_v7();
+            let sender = if payload == 1 { &target.sender } else { &cloned_sender };
+            let message_id = __run_service_scope(
+                ServiceIdentity::new(source, "publisher", CancellationToken::new(), CancellationToken::new()),
+                DaemonResources::new(),
+                || async {
+                    assert_eq!(sender.send(payload).unwrap(), 3);
+                    let (message_id, actual_source) = sender.last_id().unwrap();
+                    assert_eq!(actual_source, source);
+                    message_id
+                },
+            )
+            .await;
+            expected.push((payload, (message_id, source)));
         }
+        let [(_, (first_message, _)), (_, (second_message, _))] = expected.as_slice() else {
+            unreachable!("two publications were sent")
+        };
+        assert_ne!(first_message, second_message);
+        for (payload, identity) in expected {
+            assert_eq!(raw.try_recv()?, payload);
+            for host in [&mut first, &mut second] {
+                let transition = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    host.handle_step(&target),
+                )
+                .await?;
+                assert!(matches!(transition, TriggerTransition::Next(value, Some(id))
+                    if value == payload && id == identity));
+            }
+        }
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn topic_host_reports_unknown_provenance_for_external_broadcasts() -> Result<()> {
+        let (raw, _) = broadcast::channel(1);
+        let target = Arc::new(TestQueueTarget {
+            sender: TrackedSender::from_sender(raw.clone()),
+        });
+        let mut host = TopicHost::setup(target.clone()).await?;
+        raw.send(42)?;
+        target.send(43)?;
+        let transition = tokio::time::timeout(Duration::from_secs(1), host.handle_step(&target)).await?;
+        assert!(matches!(transition, TriggerTransition::Next(43, None)));
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct TestSignalTarget(Arc<TrackedNotify>);
+
+    impl Deref for TestSignalTarget {
+        type Target = TrackedNotify;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl Provided for TestSignalTarget {
+        async fn resolve() -> std::result::Result<Arc<Self>, crate::ProviderInitError> {
+            unreachable!("SignalHost unit tests pass constructed targets directly")
+        }
+    }
+
+    #[tokio::test]
+    async fn signal_host_fans_out_the_first_broadcast_identity() -> Result<()> {
+        let target = Arc::new(TestSignalTarget(Arc::new(TrackedNotify::new())));
+        let mut first = SignalHost;
+        let mut second = SignalHost;
+        let mut first_step = std::pin::pin!(first.handle_step(&target));
+        let mut second_step = std::pin::pin!(second.handle_step(&target));
+        assert!(futures::poll!(&mut first_step).is_pending());
+        assert!(futures::poll!(&mut second_step).is_pending());
+
+        target.notify_waiters();
+        let first_identity = target.last_id().unwrap();
+        target.notify_waiters();
+        for step in [&mut first_step, &mut second_step] {
+            let transition = tokio::time::timeout(Duration::from_secs(1), step).await?;
+            assert!(matches!(transition, TriggerTransition::Next((), Some(id)) if id == first_identity));
+        }
         Ok(())
     }
 
@@ -907,14 +969,14 @@ mod tests {
         let host_i32 = make_topic_host_for(&sender_i32);
         assert_eq!(
             host_i32.receiver_type,
-            TypeId::of::<Arc<Mutex<broadcast::Receiver<i32>>>>(),
+            TypeId::of::<Arc<Mutex<TopicReceiver<i32>>>>(),
         );
 
         let sender_string = TrackedSender::<String>::new(capacity);
         let host_string = make_topic_host_for(&sender_string);
         assert_eq!(
             host_string.receiver_type,
-            TypeId::of::<Arc<Mutex<broadcast::Receiver<String>>>>(),
+            TypeId::of::<Arc<Mutex<TopicReceiver<String>>>>(),
         );
 
         assert_ne!(host_i32.receiver_type, host_string.receiver_type);

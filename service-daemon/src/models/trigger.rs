@@ -100,7 +100,7 @@ pub fn trigger_clone_payload<T: Clone>(arc_payload: &T) -> T {
 ///
 /// # Identity Model
 /// - `message_id`: A globally unique identifier for this specific event instance.
-/// - `source_service_instance_id`: The `ServiceInstanceId` of the service that published this message.
+/// - `source_service_instance_id`: The publishing service instance ID, or the nil ID when unknown.
 ///
 /// These two fields together enable full-chain traceability: given any trigger
 /// invocation you can answer "which stone caused this ripple?".

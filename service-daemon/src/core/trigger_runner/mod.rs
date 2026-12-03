@@ -275,6 +275,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_without_identity_reports_unknown_source_to_the_handler() {
+        use futures::StreamExt;
+
+        let consumer = ServiceInstanceId::new_v7();
+        let handler: TriggerHandler<()> = Arc::new(move |ctx| {
+            Box::pin(async move {
+                assert_eq!(ctx.service_instance_id, consumer);
+                assert!(ctx.message.source_service_instance_id.as_uuid().is_nil());
+                assert!(!ctx.message.message_id.is_nil());
+                Ok(())
+            })
+        });
+        let runner = TriggerRunner::new("unknown_source", consumer, handler, RestartPolicy::default(), None);
+        let mut in_flight = dispatch::InFlightDispatches::new();
+        runner.dispatch((), None, &mut in_flight).await.unwrap();
+        in_flight.next().await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn dispatch_retry_exhaustion_propagates_typed_recoverable_failure() {
         use crate::core::context::{__run_service_scope, DaemonResources, ServiceIdentity};
         use tokio_util::sync::CancellationToken;

@@ -1,12 +1,14 @@
-use parking_lot::RwLock as PlRwLock;
-use std::future::Future;
+use parking_lot::{Mutex as PlMutex, RwLock as PlRwLock};
+use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::{
     Notify as TokioNotify, OnceCell, RwLock as TokioRwLock,
-    RwLockReadGuard as TokioRwLockReadGuard, RwLockWriteGuard as TokioRwLockWriteGuard, watch,
+    RwLockReadGuard as TokioRwLockReadGuard, RwLockWriteGuard as TokioRwLockWriteGuard, broadcast, watch,
 };
 use uuid::Uuid;
 
@@ -453,164 +455,283 @@ impl<T: Clone> DerefMut for TrackedMutexGuard<'_, T> {
 /// Generates a new UUID v7 message ID and captures the current service ID.
 /// Used by `TrackedNotify` and `TrackedSender` to maintain causal identity.
 #[inline]
-fn capture_message_identity() -> (Uuid, ServiceInstanceId) {
+fn capture_message_identity() -> MessageIdentity {
     let msg_id = Uuid::now_v7();
     let src_id = super::context::api::current_service_instance_id();
     (msg_id, src_id)
 }
 
-// ===========================================================================
-// TrackedNotify -- Notify wrapper with message identity capture
-// ===========================================================================
+pub(crate) type MessageIdentity = (Uuid, ServiceInstanceId);
 
-/// A tracked version of [`tokio::sync::Notify`] that records a UUID v7 message
-/// ID on every `notify_waiters()` / `notify_one()` call.
+#[derive(Default)]
+struct NotifyState {
+    /// Futures created in this epoch can receive its first broadcast even
+    /// before they have been polled.
+    broadcast: Arc<OnceLock<MessageIdentity>>,
+    permit: Option<MessageIdentity>,
+    next_waiter: u64,
+    waiting: BTreeMap<u64, NotifyRegistration>,
+}
+
+struct NotifyRegistration {
+    selected: Arc<OnceLock<MessageIdentity>>,
+    waker: Waker,
+}
+
+impl NotifyState {
+    fn notify_one(&mut self, identity: MessageIdentity) -> Option<Waker> {
+        if let Some((_, waiter)) = self.waiting.pop_first() {
+            let _ = waiter.selected.set(identity);
+            Some(waiter.waker)
+        } else {
+            self.permit.get_or_insert(identity);
+            None
+        }
+    }
+}
+
+struct NotifyWaiter<'a> {
+    state: &'a PlMutex<NotifyState>,
+    broadcast: Arc<OnceLock<MessageIdentity>>,
+    selected: Arc<OnceLock<MessageIdentity>>,
+    registered: Option<u64>,
+}
+
+impl NotifyWaiter<'_> {
+    fn poll(&mut self, cx: &Context<'_>) -> Poll<MessageIdentity> {
+        let waker = cx.waker().clone();
+        let mut state = self.state.lock();
+        if let Some(identity) = self.selected.get().or_else(|| self.broadcast.get()) {
+            self.registered = None;
+            return Poll::Ready(*identity);
+        }
+        if let Some(id) = self.registered {
+            if let Some(waiter) = state.waiting.get_mut(&id) {
+                let old_waker = std::mem::replace(&mut waiter.waker, waker);
+                drop(state);
+                drop(old_waker);
+            }
+        } else if let Some(identity) = state.permit.take() {
+            return Poll::Ready(identity);
+        } else {
+            let id = state.next_waiter;
+            state.next_waiter += 1;
+            state.waiting.insert(
+                id,
+                NotifyRegistration {
+                    selected: self.selected.clone(),
+                    waker,
+                },
+            );
+            self.registered = Some(id);
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for NotifyWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.registered.take() {
+            let mut state = self.state.lock();
+            let removed = state.waiting.remove(&id);
+            // Cancellation returns an unconsumed single notification to the
+            // next waiter, or leaves one permit for a future waiter.
+            let wake = self.selected.get().and_then(|&id| state.notify_one(id));
+            drop(state);
+            drop(removed);
+            if let Some(waker) = wake {
+                waker.wake();
+            }
+        }
+    }
+}
+
+/// A payload-free notification primitive that captures the message and source
+/// ID for each delivered notification.
 ///
-/// Template-generated signal providers use this type so signal emissions keep
-/// the emitting service ID and message ID for trigger tracing.
-///
-/// # Thread Safety
-///
-/// The internal ID slot uses `parking_lot::RwLock` (not tokio) because the
-/// critical section is a single `Uuid` copy (~16 bytes). `parking_lot` avoids
-/// poison semantics and async overhead while remaining safe across threads.
+/// Like Tokio Notify, it stores at most one pending single-notification permit.
+/// Broadcast notifications wake existing waiters without storing a permit.
+#[derive(Default)]
 pub struct TrackedNotify {
-    inner: TokioNotify,
-    /// The most recently generated message ID and the emitting service's ID.
-    /// Protected by a `parking_lot::RwLock` for minimal overhead (no async needed).
-    last_id: PlRwLock<Option<(Uuid, ServiceInstanceId)>>,
+    state: PlMutex<NotifyState>,
+    last_id: PlRwLock<Option<MessageIdentity>>,
 }
 
 impl TrackedNotify {
-    /// Creates a new `TrackedNotify` with no pending message ID.
+    /// Creates a notifier with no pending notifications.
     pub fn new() -> Self {
-        Self {
-            inner: TokioNotify::new(),
-            last_id: PlRwLock::new(None),
+        Self::default()
+    }
+
+    /// Notifies every waiter that already exists using the same message identity.
+    pub fn notify_waiters(&self) {
+        let identity = capture_message_identity();
+        let mut state = self.state.lock();
+        *self.last_id.write() = Some(identity);
+        let _ = std::mem::take(&mut state.broadcast).set(identity);
+        let waiting = std::mem::take(&mut state.waiting);
+        drop(state);
+        for waiter in waiting.into_values() {
+            waiter.waker.wake();
         }
     }
 
-    /// Notifies all waiting tasks, generating a new UUID v7 message ID
-    /// and capturing the current service's ID.
-    ///
-    /// The generated identity can be retrieved via [`last_id()`](Self::last_id)
-    /// by the trigger host after `notified()` returns.
-    pub fn notify_waiters(&self) {
-        let (msg_id, src_id) = capture_message_identity();
-        *self.last_id.write() = Some((msg_id, src_id));
-        self.inner.notify_waiters();
-    }
-
-    /// Notifies a single waiting task, generating a new UUID v7 message ID
-    /// and capturing the current service's ID.
+    /// Notifies the first polled waiter, or stores one permit for a future waiter.
     pub fn notify_one(&self) {
-        let (msg_id, src_id) = capture_message_identity();
-        *self.last_id.write() = Some((msg_id, src_id));
-        self.inner.notify_one();
+        let identity = capture_message_identity();
+        let mut state = self.state.lock();
+        *self.last_id.write() = Some(identity);
+        let wake = state.notify_one(identity);
+        drop(state);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
     }
 
-    /// Wait for a notification. Delegates to the inner `Notify`.
-    pub fn notified(&self) -> impl std::future::Future<Output = ()> + '_ {
-        self.inner.notified()
+    /// Waits for a notification.
+    pub fn notified(&self) -> impl Future<Output = ()> + '_ {
+        let notification = self.notified_with_identity();
+        async move {
+            notification.await;
+        }
     }
 
-    /// Retrieves and clears the most recently generated message identity.
-    ///
-    /// Returns `Some((Uuid, ServiceInstanceId))` if a signal was emitted since the last call,
-    /// `None` otherwise. The ID is cleared after reading to prevent reuse.
+    pub(crate) fn notified_with_identity(&self) -> impl Future<Output = MessageIdentity> + '_ {
+        let mut waiter = NotifyWaiter {
+            state: &self.state,
+            broadcast: self.state.lock().broadcast.clone(),
+            selected: Arc::new(OnceLock::new()),
+            registered: None,
+        };
+        poll_fn(move |cx| waiter.poll(cx))
+    }
+
+    /// Retrieves and clears the most recently recorded publication identity.
+    /// This observation is independent of any particular notification received.
     pub fn last_id(&self) -> Option<(Uuid, ServiceInstanceId)> {
         self.last_id.write().take()
     }
 }
 
-impl Default for TrackedNotify {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Clone for TrackedNotify {
-    /// Clones the inner `Notify` handle (via a new instance) and resets the
-    /// last message ID. Each clone gets its own independent ID slot.
+    /// Creates an independent notifier and copies the last publication identity.
     fn clone(&self) -> Self {
         Self {
-            inner: TokioNotify::new(),
+            state: PlMutex::default(),
             last_id: PlRwLock::new(*self.last_id.read()),
         }
     }
 }
 
-// ===========================================================================
-// TrackedSender -- broadcast::Sender wrapper with message identity capture
-// ===========================================================================
+#[derive(Clone)]
+pub(crate) struct QueueMessage<P> {
+    pub(crate) payload: P,
+    pub(crate) identity: MessageIdentity,
+}
 
-/// A tracked version of [`tokio::sync::broadcast::Sender<P>`] that records a
-/// UUID v7 message ID on every `send()` call.
-///
-/// Queue providers use this type in generated code so message emissions keep
-/// the emitting service ID and message ID for trigger tracing.
+pub(crate) enum TopicReceiver<P> {
+    Tracked(broadcast::Receiver<QueueMessage<P>>),
+    Raw(broadcast::Receiver<P>),
+}
+
+impl<P: Clone> TopicReceiver<P> {
+    pub(crate) async fn recv(
+        &mut self,
+    ) -> Result<(P, Option<MessageIdentity>), broadcast::error::RecvError> {
+        match self {
+            Self::Tracked(rx) => rx.recv().await.map(|msg| (msg.payload, Some(msg.identity))),
+            Self::Raw(rx) => rx.recv().await.map(|payload| (payload, None)),
+        }
+    }
+}
+
+/// A broadcast sender with event identity tracking for Queue triggers.
 pub struct TrackedSender<P> {
-    inner: tokio::sync::broadcast::Sender<P>,
-    /// The most recently generated message ID and emitting service's ID.
-    last_id: PlRwLock<Option<(Uuid, ServiceInstanceId)>>,
+    raw: broadcast::Sender<P>,
+    tracked: Option<broadcast::Sender<QueueMessage<P>>>,
+    last_id: PlRwLock<Option<MessageIdentity>>,
 }
 
 impl<P: Clone> TrackedSender<P> {
-    /// Creates a new `TrackedSender` wrapping a broadcast channel with the
-    /// given non-zero capacity.
+    /// Creates a tracked sender with the given non-zero queue capacity.
     pub fn new(capacity: NonZeroUsize) -> Self {
-        let (tx, _) = tokio::sync::broadcast::channel(capacity.get());
+        let (raw, _) = broadcast::channel(capacity.get());
+        let (tracked, _) = broadcast::channel(capacity.get());
         Self {
-            inner: tx,
+            raw,
+            tracked: Some(tracked),
             last_id: PlRwLock::new(None),
         }
     }
 
-    /// Wraps an existing `broadcast::Sender<P>` into a tracked sender.
-    pub fn from_sender(sender: tokio::sync::broadcast::Sender<P>) -> Self {
+    /// Wraps an existing broadcast channel. Trigger deliveries on that channel
+    /// have unknown provenance because other sender handles can publish directly.
+    pub fn from_sender(sender: broadcast::Sender<P>) -> Self {
         Self {
-            inner: sender,
+            raw: sender,
+            tracked: None,
             last_id: PlRwLock::new(None),
         }
     }
 
-    /// Sends a value to all active receivers, generating a new UUID v7 message ID
-    /// and capturing the current service's ID.
-    ///
-    /// The generated identity can be retrieved via [`last_id()`](Self::last_id).
-    pub fn send(&self, value: P) -> Result<usize, tokio::sync::broadcast::error::SendError<P>> {
-        let (msg_id, src_id) = capture_message_identity();
-        *self.last_id.write() = Some((msg_id, src_id));
-        self.inner.send(value)
+    /// Sends a value to all active receivers and captures its publication identity.
+    pub fn send(&self, value: P) -> Result<usize, broadcast::error::SendError<P>> {
+        let identity = capture_message_identity();
+        *self.last_id.write() = Some(identity);
+        let Some(tracked) = &self.tracked else {
+            return self.raw.send(value);
+        };
+
+        // Existing callers can receive plain payloads through a Tokio receiver.
+        // Trigger hosts receive the envelope through a separate channel.
+        if self.raw.receiver_count() == 0 {
+            return tracked
+                .send(QueueMessage { payload: value, identity })
+                .map_err(|err| broadcast::error::SendError(err.0.payload));
+        }
+        if tracked.receiver_count() == 0 {
+            return self.raw.send(value);
+        }
+
+        let plain_count = self.raw.send(value.clone()).unwrap_or(0);
+        match tracked.send(QueueMessage { payload: value, identity }) {
+            Ok(count) => Ok(plain_count + count),
+            Err(_) if plain_count != 0 => Ok(plain_count),
+            Err(err) => Err(broadcast::error::SendError(err.0.payload)),
+        }
     }
 
-    /// Creates a new `broadcast::Receiver` for this channel.
-    ///
-    /// Required by `TopicHost::setup()` to establish the receive end.
-    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<P> {
-        self.inner.subscribe()
+    /// Creates a payload-only receiver with its own bounded broadcast buffer.
+    /// Raw and trigger receivers can observe different ordering of concurrent sends.
+    pub fn subscribe(&self) -> broadcast::Receiver<P> {
+        self.raw.subscribe()
     }
 
-    /// Returns the number of active receivers.
+    pub(crate) fn subscribe_topic(&self) -> TopicReceiver<P> {
+        match &self.tracked {
+            Some(sender) => TopicReceiver::Tracked(sender.subscribe()),
+            None => TopicReceiver::Raw(self.subscribe()),
+        }
+    }
+
+    /// Returns the number of active receivers across both delivery paths.
     pub fn receiver_count(&self) -> usize {
-        self.inner.receiver_count()
+        self.raw.receiver_count()
+            + self.tracked.as_ref().map_or(0, broadcast::Sender::receiver_count)
     }
 
-    /// Retrieves and clears the most recently generated message identity.
-    ///
-    /// Returns `Some((Uuid, ServiceInstanceId))` if a message was sent since the last call,
-    /// `None` otherwise. The ID is cleared after reading to prevent reuse.
+    /// Retrieves and clears the most recently recorded publication identity.
+    /// This observation is independent of any particular payload received.
     pub fn last_id(&self) -> Option<(Uuid, ServiceInstanceId)> {
         self.last_id.write().take()
     }
 }
 
 impl<P: Clone> Clone for TrackedSender<P> {
-    /// Clones the inner `broadcast::Sender` (cheap, reference-counted) and
-    /// copies the current last_id state.
     fn clone(&self) -> Self {
         Self {
-            inner: self.inner.clone(),
+            raw: self.raw.clone(),
+            tracked: self.tracked.clone(),
             last_id: PlRwLock::new(*self.last_id.read()),
         }
     }
@@ -625,6 +746,37 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn tracked_notify_passes_a_cancelled_single_notification_to_the_next_waiter() {
+        let signal = TrackedNotify::new();
+        let mut first = Box::pin(signal.notified());
+        let mut second = std::pin::pin!(signal.notified_with_identity());
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+
+        signal.notify_one();
+        let identity = signal.last_id().unwrap();
+        drop(first);
+        assert_eq!(futures::poll!(&mut second), Poll::Ready(identity));
+    }
+
+    #[tokio::test]
+    async fn tracked_notify_preserves_an_unpolled_broadcast_and_pending_permit() {
+        let signal = TrackedNotify::new();
+        let mut broadcast = std::pin::pin!(signal.notified_with_identity());
+        signal.notify_one();
+        let permit_id = signal.last_id().unwrap();
+        signal.notify_one();
+        signal.notify_waiters();
+        let broadcast_id = signal.last_id().unwrap();
+
+        assert_eq!(futures::poll!(&mut broadcast), Poll::Ready(broadcast_id));
+        let mut single = std::pin::pin!(signal.notified_with_identity());
+        assert_eq!(futures::poll!(&mut single), Poll::Ready(permit_id));
+        let mut idle = std::pin::pin!(signal.notified());
+        assert!(futures::poll!(&mut idle).is_pending());
+    }
 
     #[tokio::test]
     async fn test_state_manager_zero_copy() {

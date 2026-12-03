@@ -62,7 +62,7 @@ impl<T> Drop for AbortOnDropJoinHandle<T> {
 pub struct DispatchContext<P> {
     /// The `ServiceInstanceId` of the trigger service.
     pub service_instance_id: ServiceInstanceId,
-    /// The `ServiceInstanceId` of the service that originally emitted the event.
+    /// The emitting service instance ID, or the nil ID if the source is unknown.
     pub source_service_instance_id: ServiceInstanceId,
     /// Monotonically increasing sequence number within this trigger service.
     pub instance_seq: u64,
@@ -169,7 +169,7 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
     ) -> Result<()> {
         let seq = self.instance_counter.fetch_add(1, Ordering::Relaxed);
         let (message_id, source_service_instance_id) =
-            identity.unwrap_or_else(|| (generate_message_id(), self.service_instance_id));
+            identity.unwrap_or_else(|| (generate_message_id(), ServiceInstanceId::default()));
         if let Some(policy_overlays) = &self.policy_overlays {
             policy_overlays.apply_effective_concurrency(self.service_instance_id, self.generation);
         }
