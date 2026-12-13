@@ -23,6 +23,8 @@ file-logging = ["dep:flate2", "dep:tracing-appender", "dep:serde_json", "dep:sha
 # Enable runtime behavioral topology collection and visualization.
 # Gates the topology collector service; message_id generation is always-on.
 diagnostics = []
+# Enable detailed tracing for runtime troubleshooting.
+diagnostic-tracing = []
 
 [dependencies]
 service-daemon-macro = { version = "0.1.0-alpha.6", path = "../service-daemon-macro" }

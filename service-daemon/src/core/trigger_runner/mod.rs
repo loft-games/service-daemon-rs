@@ -294,6 +294,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_permit_trace_requires_contention_and_feature() {
+        use std::sync::Mutex;
+
+        use futures::StreamExt;
+        use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+        #[derive(Clone, Default)]
+        struct DispatchEvents(Arc<Mutex<Vec<&'static str>>>);
+
+        impl<S: tracing::Subscriber> Layer<S> for DispatchEvents {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                let metadata = event.metadata();
+                if *metadata.level() == tracing::Level::TRACE
+                    && metadata.target().ends_with("trigger_runner::dispatch")
+                {
+                    self.0.lock().unwrap().push(metadata.name());
+                }
+            }
+        }
+
+        let events = DispatchEvents::default();
+        let _subscriber =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
+        let runner = TriggerRunner::new(
+            "permit_trace",
+            ServiceInstanceId::new_v7(),
+            Arc::new(|_ctx| Box::pin(async { Ok(()) })),
+            RestartPolicy::default(),
+            None,
+        );
+        let mut in_flight = dispatch::InFlightDispatches::new();
+
+        runner.dispatch((), None, &mut in_flight).await.unwrap();
+        assert!(events.0.lock().unwrap().is_empty());
+        in_flight.next().await.unwrap().unwrap();
+
+        let held = runner.semaphore.clone().acquire_owned().await.unwrap();
+        let mut dispatch = std::pin::pin!(runner.dispatch((), None, &mut in_flight));
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        let started = "dispatch_permit_wait_started";
+        let acquired = "dispatch_permit_acquired";
+        let (waiting, finished): (&[_], &[_]) = if cfg!(feature = "diagnostic-tracing") {
+            (&[started], &[started, acquired])
+        } else {
+            (&[], &[])
+        };
+        assert_eq!(events.0.lock().unwrap().as_slice(), waiting);
+        drop(held);
+        dispatch.await.unwrap();
+        assert_eq!(events.0.lock().unwrap().as_slice(), finished);
+    }
+
+    #[tokio::test]
     async fn dispatch_retry_exhaustion_propagates_typed_recoverable_failure() {
         use crate::core::context::{__run_service_scope, DaemonResources, ServiceIdentity};
         use tokio_util::sync::CancellationToken;

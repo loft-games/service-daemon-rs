@@ -60,6 +60,23 @@ For file output, call `enable_file_logging()` and include `__file_log__` when
 selecting services by tag. With a custom subscriber, `DaemonLayer` forwards
 events to both queues; the subscriber's filters apply to both outputs.
 
+### Dispatch permit tracing
+
+The opt-in `diagnostic-tracing` Cargo feature enables detailed runtime traces.
+Add it to the `features` list for your `service-daemon` dependency and enable
+TRACE for trigger dispatch when running the application.
+
+```sh
+RUST_LOG='info,service_daemon::core::trigger_runner::dispatch=trace' cargo run
+```
+
+If a trigger dispatch has to wait for a concurrency permit, the framework
+emits `dispatch_permit_wait_started` on the first pending poll. When the permit
+is acquired, `dispatch_permit_acquired` reports the elapsed time in `wait_us`.
+Both traces carry the trigger name, service instance ID, and dispatch sequence.
+The first trace also samples the number of available permits. Immediate
+acquisitions skip both events.
+
 ### Enabling Diagnostics
 
 **Standard initialization** (recommended for all binaries):

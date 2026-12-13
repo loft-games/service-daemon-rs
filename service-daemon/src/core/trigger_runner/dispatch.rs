@@ -174,21 +174,61 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
             policy_overlays.apply_effective_concurrency(self.service_instance_id, self.generation);
         }
 
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|error| {
-                TriggerDispatchFailure::new(
-                    TriggerDispatchFailureKind::DispatchPermitAcquireFailed,
-                    self.name,
-                    self.service_instance_id,
-                    Some(seq),
-                    Some(message_id),
-                    format!("could not acquire dispatch permit: {error}"),
-                )
-            })?;
+        let acquire_permit = self.semaphore.clone().acquire_owned();
+        #[cfg(feature = "diagnostic-tracing")]
+        let acquire_permit = async {
+            use std::{
+                future::{Future, poll_fn},
+                time::Instant,
+            };
+
+            if !tracing::enabled!(tracing::Level::TRACE) {
+                return acquire_permit.await;
+            }
+
+            tokio::pin!(acquire_permit);
+            let mut wait_started = None;
+            let result = poll_fn(|cx| {
+                let poll = acquire_permit.as_mut().poll(cx);
+                if poll.is_pending() && wait_started.is_none() {
+                    wait_started = Some(Instant::now());
+                    tracing::trace!(
+                        name: "dispatch_permit_wait_started",
+                        trigger = self.name,
+                        service_instance_id = %self.service_instance_id,
+                        seq,
+                        available_permits = self.semaphore.available_permits(),
+                        "trigger waiting for dispatch permit"
+                    );
+                }
+                poll
+            })
+            .await;
+
+            if let Some(started) = wait_started
+                && result.is_ok()
+            {
+                tracing::trace!(
+                    name: "dispatch_permit_acquired",
+                    trigger = self.name,
+                    service_instance_id = %self.service_instance_id,
+                    seq,
+                    wait_us = started.elapsed().as_micros() as u64,
+                    "trigger acquired dispatch permit"
+                );
+            }
+            result
+        };
+        let permit = acquire_permit.await.map_err(|error| {
+            TriggerDispatchFailure::new(
+                TriggerDispatchFailureKind::DispatchPermitAcquireFailed,
+                self.name,
+                self.service_instance_id,
+                Some(seq),
+                Some(message_id),
+                format!("could not acquire dispatch permit: {error}"),
+            )
+        })?;
         if let Some(runtime_facts) = &self.runtime_facts {
             runtime_facts.record_dispatched();
         }
