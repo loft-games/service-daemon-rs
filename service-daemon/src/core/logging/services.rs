@@ -1,92 +1,127 @@
-use std::io::{Write as _, stderr};
+use std::cell::Cell;
+use std::io::{self, IsTerminal, stderr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 
-use tokio::sync::broadcast;
+use jiff::Timestamp;
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
+use tracing_appender::non_blocking::NonBlockingBuilder;
+use tracing_subscriber::{fmt, prelude::*};
 
-use crate::ServicePriority;
-use crate::service;
+use crate::{ServicePriority, service};
 
-use super::model::{LogEvent, effective_batch_size, get_log_queue};
-use super::render::{LogProcessingGuard, render_to_buf};
+use super::dispatch::{batch_limit, dispatcher};
+use super::event::CapturedEvent;
 
-/// A background service that consumes the LogQueue and renders events to stderr.
-/// It uses ShutdownOrder::SYSTEM (100) to ensure it exits last.
-///
-/// ## Responsibility
-/// Console output **only**. File persistence is handled by the independent
-/// `file_log_service` (behind the `file-logging` feature gate).
-///
-/// ## Batch Drain Strategy
-/// Instead of processing events one-by-one with per-event lock acquisition,
-/// this service uses a batch buffer:
-/// 1. Block until at least one event arrives (`recv().await`).
-/// 2. Greedily drain all immediately available events via `try_recv()`.
-/// 3. Flush the entire batch in one pass with a single reentrancy guard.
+static CONSOLE: Mutex<Option<ConsoleWorker>> = Mutex::new(None);
+static CONSOLE_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static RECORD_TIME: Cell<Timestamp> = const { Cell::new(Timestamp::UNIX_EPOCH) };
+}
+
+struct RecordTime;
+
+impl fmt::time::FormatTime for RecordTime {
+    fn format_time(&self, writer: &mut fmt::format::Writer<'_>) -> std::fmt::Result {
+        write!(writer, "{}", RECORD_TIME.get())
+    }
+}
+
+pub(super) fn record_console_drop() {
+    CONSOLE_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+struct ConsoleWorker {
+    thread: JoinHandle<()>,
+}
+
+impl ConsoleWorker {
+    fn start() -> io::Result<Self> {
+        let (sender, mut receiver) = mpsc::channel::<Arc<CapturedEvent>>(batch_limit());
+        let dispatch =
+            dispatcher().ok_or_else(|| io::Error::other("log dispatcher unavailable"))?;
+        let thread = thread::Builder::new()
+            .name("service-daemon-console-format".into())
+            .spawn(move || {
+                let (writer, guard) = NonBlockingBuilder::default()
+                    .thread_name("service-daemon-console")
+                    .buffered_lines_limit(batch_limit())
+                    .finish(stderr());
+                let dropped = writer.error_counter();
+                let subscriber = tracing_subscriber::registry().with(
+                    fmt::layer()
+                        .with_ansi(stderr().is_terminal())
+                        .with_timer(RecordTime)
+                        .with_writer(writer),
+                );
+                // Registry parent release looks up the current dispatcher.
+                let subscriber = tracing::Dispatch::new(subscriber);
+                tracing::dispatcher::with_default(&subscriber, || {
+                    while let Some(event) = receiver.blocking_recv() {
+                        RECORD_TIME.set(event.timestamp);
+                        event.render(&subscriber);
+                    }
+                });
+                CONSOLE_DROPPED.fetch_add(dropped.dropped_lines() as u64, Ordering::Relaxed);
+                drop(guard);
+            })?;
+        dispatch.console(Some(sender));
+        Ok(Self { thread })
+    }
+}
+
+pub(super) fn init_with_console<T, E>(init: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let mut console = CONSOLE.lock();
+    let started = console.is_none();
+    if started {
+        match ConsoleWorker::start() {
+            Ok(worker) => *console = Some(worker),
+            Err(error) => eprintln!("service-daemon console failed to start: {error}"),
+        }
+    }
+
+    let result = init();
+    if started
+        && result.is_err()
+        && console.take().is_some()
+        && let Some(dispatch) = dispatcher()
+    {
+        dispatch.console(None);
+    }
+    result
+}
+
 #[service(priority = ServicePriority::SYSTEM, tags = ["__log__"])]
 pub async fn log_service() -> anyhow::Result<()> {
-    let mut rx = get_log_queue().tx.subscribe();
-    let batch_size = effective_batch_size();
-    let mut buffer: Vec<Arc<LogEvent>> = Vec::with_capacity(batch_size);
-
-    while !service_daemon::is_shutdown() {
-        tokio::select! {
-            biased;
-            _ = service_daemon::wait_shutdown() => {
-                break;
-            }
-            result = rx.recv() => {
-                match result {
-                    Ok(event) => {
-                        buffer.push(event);
-
-                        // Greedily drain all immediately available events
-                        while buffer.len() < batch_size {
-                            match rx.try_recv() {
-                                Ok(event) => buffer.push(event),
-                                Err(_) => break,
-                            }
-                        }
-
-                        // Flush the entire batch under a single reentrancy guard
-                        {
-                            let _guard = LogProcessingGuard::enter();
-                            let mut render_buf = String::with_capacity(256);
-                            for event in buffer.drain(..) {
-                                render_to_buf(&event, &mut render_buf);
-                                render_buf.push('\n');
-                                {
-                                    let stderr = stderr();
-                                    let _ = stderr.lock().write_all(render_buf.as_bytes());
-                                }
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        tracing::warn!(skipped = n, "LogService lagged, some messages were dropped");
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
+    {
+        let mut console = CONSOLE.lock();
+        if console.is_none() {
+            *console = Some(ConsoleWorker::start()?);
         }
     }
-
-    // Drain any remaining logs before exiting
-    while let Ok(event) = rx.try_recv() {
-        buffer.push(event);
-    }
-    if !buffer.is_empty() {
-        let _guard = LogProcessingGuard::enter();
-        let mut render_buf = String::with_capacity(256);
-        for event in buffer.drain(..) {
-            render_to_buf(&event, &mut render_buf);
-            render_buf.push('\n');
-            {
-                let stderr = stderr();
-                let _ = stderr.lock().write_all(render_buf.as_bytes());
-            }
+    service_daemon::wait_shutdown().await;
+    let worker = {
+        let mut console = CONSOLE.lock();
+        let worker = console.take();
+        if worker.is_some()
+            && let Some(dispatch) = dispatcher()
+        {
+            dispatch.console(None);
         }
+        worker
+    };
+    if let Some(worker) = worker {
+        tokio::task::spawn_blocking(move || worker.thread.join())
+            .await?
+            .map_err(|_| anyhow::anyhow!("console log worker panicked"))?;
     }
-
-    tracing::info!("LogService shutting down (Priority: SYSTEM)");
     Ok(())
+}
+
+#[cfg(all(test, feature = "file-logging"))]
+pub(super) fn console_drops() -> u64 {
+    CONSOLE_DROPPED.load(Ordering::Relaxed)
 }

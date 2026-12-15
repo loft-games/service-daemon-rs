@@ -612,7 +612,7 @@ Current baseline notes:
   with Croner's default features (including its Chrono backend) disabled.
 - No-default-features removes Croner but still uses `tokio`
   with `full` and `tracing`.
-- All-features adds `tracing-appender`, `serde_json`, `sha2`, and the pure-Rust `flate2`
+- All-features adds `serde_json`, `sha2`, and the pure-Rust `flate2`
   gzip backend through `file-logging`; `simulation` and `diagnostics` do not
   currently add external dependencies.
 - `cargo deny --locked check` is the CI dependency-policy gate.
@@ -802,7 +802,7 @@ Run benchmarks and full-size fixtures separately:
 ```bash
 cargo bench -p service-daemon --features file-logging --bench framework -- file_logging
 cargo test -p service-daemon --release --features file-logging --lib logging_performance -- --ignored --nocapture
-# Exact 100MiB rotation boundary.
+# 100 MiB closed-file volume boundary.
 cargo test -p service-daemon --release --features file-logging --lib core::logging::benchmarks::logging_scale_100mib -- --ignored --exact --nocapture
 # About 2GiB of input; needs sufficient disk space and several minutes.
 cargo test -p service-daemon --release --features file-logging --lib logging_scale_100mib_and_1gib -- --ignored --nocapture
@@ -836,10 +836,10 @@ Before cutting a release that changes deployment-facing behavior, review
 [Security and Deployment Contract](security-deployment.md) and check:
 
 - framework logs still do not promise automatic secret redaction;
-- file logging still degrades to console-only when the appender cannot
-  initialize, and remains documented as best-effort operational logging;
-- file logging defaults to elapsed 8h ±5% or 100MiB rotation, preserves complete
-  lines and the active file at shutdown, and migrates legacy names;
+- console output stays available while file logging retries storage errors,
+  and queued file records are recovered when the path becomes writable;
+- raw file rotation defaults to 8 hours ±5%, and the archive thread splits
+  closed files at the 100 MiB soft volume target while preserving records;
 - three-stage compression uses independent configurable levels, daily processing
   waits for day closure, monthly volumes are independently readable, source cleanup
   follows durable publication, and no automatic retention deletion is promised;

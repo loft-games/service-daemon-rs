@@ -195,14 +195,15 @@ The main internal modules are:
   - `runner/wave.rs`: Priority startup/shutdown wave orchestration.
 - **`core/logging/`**: Logging and diagnostic event pipeline.
   - `mod.rs`: Public logging facade, subscriber initialization, and re-exports.
-  - `model.rs`: Log event model, independent console/file broadcast queues, and batch-size configuration.
+  - `dispatch.rs`: Shared ingress, batched fan-out, and backpressure from file output.
+  - `model.rs`: Log event model, topology broadcast queue, and batch-size configuration.
   - `layer.rs`: `DaemonLayer` and span field extraction. It captures causal context (UUIDv7 message IDs, UUID-backed service instance IDs, and trigger instance IDs) for asynchronous tracing.
   - `render.rs`: Console and feature-gated JSON rendering. Console timestamps convert the captured UTC instant to the process-local timezone and include its numeric offset; the event model and JSON serialization remain UTC.
-  - `services.rs`: Console log drain service.
+  - `services.rs`: Independent stderr writer and managed custom-console drain.
   - `file_config.rs`: Public rotation and archive settings, defaults and validation.
-  - `file.rs`: Sends complete JSON records to the writer and manages the archive thread.
-  - `rotation.rs`: Counts written bytes, checks rotation deadlines, and journals file renames.
-  - `archive.rs`: Compresses fragments and builds daily and monthly archives.
+  - `file.rs`: Unbounded ingress, JSON serialization and forwarding to the buffered file writer.
+  - `rotation.rs`: Checks time after a batch flush and hands closed raw files to the archive thread.
+  - `archive.rs`: Splits closed raw files and builds fragment, daily and monthly archives.
   - `archive/legacy.rs`: Recovers old concatenation transactions before migration.
   - **Allocation behavior**: Uses 1-byte enums for levels and `Cow<'static, str>` for metadata. Tracing IDs use UUID-backed service instance fields and numeric sequence fields instead of heap-allocated composite strings.
 - **`core/triggers.rs`**: Built-in trigger hosts (Cron, Queues, Watchers). Each host manages its own resource lifecycle via `setup` and `handle_step`.
@@ -227,16 +228,20 @@ The main internal modules are:
 
 ### File archive processing
 
-The writer reads file size on open and counts successful writes afterward. It
-checks time and size before writing a complete record. During interval rotation,
-`Instant` tracks elapsed time; the active sidecar saves the sampled wall-clock
-deadline, starting local date, identity and sequence. The rename journal closes
-the old handle before moving the file and records the next active state.
+The file forwarder drains an unbounded event channel and submits complete JSON
+lines to the bounded `tracing_appender::NonBlocking` queue. Its worker writes
+through `BufWriter<ActiveLogWriter>`. After a batch flush, the active writer
+checks the configured time policy. Interval rotation uses an `Instant` deadline
+and an active sidecar records the wall-clock deadline and starting local date.
+The writer closes the old handle, renames it to a uniquely named raw source, and
+opens a new active file through `RollingFileAppender`.
 
-One archive thread runs fragment compression before daily recompression, then
-monthly recompression. Jobs yield between data blocks of at most 64KiB. A rotation
-notification triggers discovery; a 60-second scan picks up missed notifications.
-Failed candidates have separate retry deadlines.
+One archive thread splits closed raw input at complete record boundaries, using
+the configured uncompressed size as a soft target. It writes plain fragments or
+compresses them directly, then runs eligible daily and monthly recompression.
+Jobs yield between blocks of at most 64 KiB. A rotation notification triggers
+discovery and a 60-second scan picks up missed notifications. Failed candidates
+have separate retry deadlines.
 
 Daily/monthly start delays and delays between monthly volumes are sampled
 independently and saved in the transaction manifest. Runtime waits use `Instant`.
@@ -248,7 +253,7 @@ monthly job retains its reader so another month can run without reopening it.
 Each v2 manifest records input identities, output ranges, SHA-256 checksums and
 cleanup progress. Publication follows this order:
 
-1. Finish the gzip stream and sync the temporary file.
+1. Finish the volume and sync the temporary file.
 2. Save the pending output's name, checksum and input range.
 3. Rename the output into place and sync the directory.
 4. Commit the output in the manifest, then remove fully covered sources.

@@ -1,3 +1,5 @@
+mod dispatch;
+mod event;
 mod layer;
 pub(crate) mod model;
 mod render;
@@ -19,7 +21,7 @@ pub use layer::DaemonLayer;
 pub use model::{LogBatchSizeError, MAX_LOG_BATCH_SIZE, set_log_batch_size};
 
 #[cfg(feature = "file-logging")]
-pub use file::{enable_file_logging, try_enable_file_logging};
+pub use file::{FileLogStatus, enable_file_logging, file_log_status, try_enable_file_logging};
 #[cfg(feature = "file-logging")]
 pub use file_config::{
     FileLogArchiveConfig, FileLogCompression, FileLogConfig, FileLogConfigError, RotationPolicy,
@@ -77,18 +79,27 @@ pub fn init_logging() {
 /// }
 /// ```
 pub fn try_init_logging() -> Result<(), tracing_subscriber::util::TryInitError> {
-    let configured = std::env::var("RUST_LOG").ok();
-    let filter = |default| match &configured {
-        Some(directives) => tracing_subscriber::EnvFilter::try_new(directives)
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        None => tracing_subscriber::EnvFilter::new(default),
-    };
+    use tracing_subscriber::EnvFilter;
 
-    let subscriber = tracing_subscriber::registry()
-        .with(layer::CaptureLayer::Console.with_filter(filter("info")));
-    #[cfg(feature = "file-logging")]
-    let subscriber = subscriber.with(layer::CaptureLayer::File.with_filter(filter("debug")));
-    subscriber.try_init()
+    let (capture, filter) = match std::env::var("RUST_LOG") {
+        Ok(directives) => (
+            layer::CaptureLayer::All,
+            EnvFilter::try_new(directives).unwrap_or_else(|_| EnvFilter::new("info")),
+        ),
+        Err(_) => (
+            layer::CaptureLayer::DefaultLevels,
+            EnvFilter::new(if cfg!(feature = "file-logging") {
+                "debug"
+            } else {
+                "info"
+            }),
+        ),
+    };
+    services::init_with_console(|| {
+        tracing_subscriber::registry()
+            .with(capture.with_filter(filter))
+            .try_init()
+    })
 }
 
 #[cfg(test)]
@@ -472,6 +483,9 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(DaemonLayer);
 
         tracing::subscriber::with_default(subscriber, f);
+        if let Some(dispatcher) = super::dispatch::dispatcher() {
+            let _ = dispatcher.barrier().blocking_recv();
+        }
 
         // Collect only events produced during our closure
         let mut events = Vec::new();
@@ -600,10 +614,8 @@ mod tests {
     }
 
     #[test]
-    fn daemon_layer_send_is_non_blocking() {
-        // Verify that DaemonLayer::on_event returns immediately even when
-        // no receiver is actively consuming. The broadcast channel with
-        // capacity 1024 absorbs events without blocking the caller.
+    fn daemon_layer_console_send_is_non_blocking() {
+        // The console broadcast queue accepts a burst while its receiver is idle.
         let event_count = 100;
         let events = collect_events_with_daemon_layer(|| {
             for i in 0..event_count {
@@ -627,3 +639,6 @@ mod tests {
 
 #[cfg(all(test, feature = "file-logging"))]
 pub(crate) mod benchmarks;
+
+#[cfg(all(test, feature = "file-logging"))]
+mod stress;

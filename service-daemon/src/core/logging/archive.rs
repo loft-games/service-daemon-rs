@@ -1,7 +1,7 @@
 //! Incremental archive scheduler and durable provenance for recompressed output.
 use super::{
-    file_config::FileLogConfig,
-    rotation::{active_date, pending_fragment, save_json, sync_directory},
+    file_config::{FileLogCompression, FileLogConfig},
+    rotation::{active_date, closed_prefix, pending_fragment, save_json, sync_directory},
 };
 use self::input::{FileIdentity, InputDirectory, SourceBytes};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
@@ -49,6 +49,13 @@ pub(super) fn rotated_log_name(prefix: &str, period: &str, sequence: Option<u32>
         None => format!("{stem}.{period}{extension}"),
     }
 }
+fn closed_segment<'a>(prefix: &str, name: &'a str) -> Option<(&'a str, &'a str)> {
+    let (stamp, id) = name.strip_prefix(&closed_prefix(prefix))?.split_once('.')?;
+    DateTime::strptime("%Y-%m-%d-%H-%M-%S", stamp).ok()?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some((stamp, id))
+}
+
 fn split_extension(prefix: &str) -> (&str, &str) {
     match prefix.rfind('.') {
         Some(index) if index > 0 && index + 1 < prefix.len() => prefix.split_at(index),
@@ -183,6 +190,10 @@ struct Manifest {
     level: u32,
     volume_size: u64,
     #[serde(default)]
+    split_raw: bool,
+    #[serde(default)]
+    plain: bool,
+    #[serde(default)]
     wait: Option<ArchiveWait>,
     #[serde(default)]
     volume_jitter: Duration,
@@ -213,6 +224,8 @@ impl Manifest {
         };
         if self.version != 2
             || !component(&self.id)
+            || (self.split_raw && (self.stage != Stage::Fragment || self.sources.len() != 1))
+            || (self.plain && !self.split_raw)
             || self.level > 9
             || self.volume_size == 0
             || Instant::now().checked_add(self.volume_jitter).is_none()
@@ -275,6 +288,34 @@ impl Write for HashedWriter {
         self.file.flush()
     }
 }
+enum ArchiveEncoder {
+    Gzip(GzEncoder<HashedWriter>),
+    Plain(HashedWriter),
+}
+
+impl ArchiveEncoder {
+    fn output(&self) -> &HashedWriter {
+        match self {
+            Self::Gzip(encoder) => encoder.get_ref(),
+            Self::Plain(writer) => writer,
+        }
+    }
+
+    fn finish(self) -> io::Result<HashedWriter> {
+        match self {
+            Self::Gzip(encoder) => encoder.finish(),
+            Self::Plain(writer) => Ok(writer),
+        }
+    }
+
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Gzip(encoder) => encoder.write_all(bytes),
+            Self::Plain(writer) => writer.write_all(bytes),
+        }
+    }
+}
+
 struct Reader {
     stream: Box<dyn BufRead + Send>,
     skip: u64,
@@ -292,7 +333,7 @@ struct Job {
     inputs: Arc<InputDirectory>,
     cursor: Cursor,
     reader: Option<Reader>,
-    encoder: Option<GzEncoder<HashedWriter>>,
+    encoder: Option<ArchiveEncoder>,
     verify: Option<Verify>,
     cleanup: usize,
     reserved: HashSet<String>,
@@ -437,6 +478,27 @@ impl Job {
         Ok(())
     }
     fn output_name(&self) -> io::Result<String> {
+        let prefix = self
+            .path
+            .parent()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::other("archive namespace missing"))?;
+        let prefix = decode(prefix)?;
+        if self.manifest.split_raw {
+            let (stamp, id) = closed_segment(&prefix, &self.manifest.sources[0].name)
+                .ok_or_else(|| io::Error::other("invalid closed raw log name"))?;
+            let part = self.manifest.outputs.len() + 1;
+            let marker = format!("segment.{stamp}-{id}.{part}");
+            let mut name = rotated_log_name(&prefix, &marker, None);
+            if !self.manifest.plain {
+                name.push_str(".gz");
+            }
+            if self.directory.join(&name).exists() || self.reserved.contains(&name) {
+                return Err(io::Error::other("existing raw-log volume has no transaction proof"));
+            }
+            return Ok(name);
+        }
         let mut sequence = 1_u32;
         loop {
             let marker = match self.manifest.stage {
@@ -452,13 +514,6 @@ impl Job {
                 Stage::Daily => format!("daily.{}.{sequence}", self.manifest.date),
                 Stage::Monthly => format!("monthly.{}.part{sequence:04}", self.manifest.date),
             };
-            let prefix = self
-                .path
-                .parent()
-                .and_then(|path| path.file_name())
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| io::Error::other("archive namespace missing"))?;
-            let prefix = decode(prefix)?;
             let name = format!("{}.gz", rotated_log_name(&prefix, &marker, None));
             if !self.directory.join(&name).exists()
                 && !self.reserved.contains(&name)
@@ -482,14 +537,16 @@ impl Job {
                 .truncate(true)
                 .write(true)
                 .open(self.temporary())?;
-            self.encoder = Some(GzEncoder::new(
-                HashedWriter {
-                    file,
-                    hash: Sha256::new(),
-                    bytes: 0,
-                },
-                Compression::new(self.manifest.level),
-            ));
+            let writer = HashedWriter {
+                file,
+                hash: Sha256::new(),
+                bytes: 0,
+            };
+            self.encoder = Some(if self.manifest.plain {
+                ArchiveEncoder::Plain(writer)
+            } else {
+                ArchiveEncoder::Gzip(GzEncoder::new(writer, Compression::new(self.manifest.level)))
+            });
         }
         Ok(())
     }
@@ -626,21 +683,31 @@ impl Job {
             .encoder
             .as_mut()
             .ok_or_else(|| io::Error::other("archive encoder missing"))?;
-        let split = self.manifest.stage == Stage::Monthly
-            && encoder.get_ref().bytes >= self.manifest.volume_size;
-        let count = if split {
-            data[..data.len().min(BLOCK)]
-                .iter()
+        let limit = self.manifest.volume_size;
+        let split = self.manifest.stage == Stage::Monthly && encoder.output().bytes >= limit;
+        let data = &data[..data.len().min(BLOCK)];
+        let count = if self.manifest.split_raw {
+            // Seal at the first record boundary at or beyond the soft limit.
+            // Bound each read even when a single record spans many blocks.
+            let start = self.cursor.offset - self.manifest.cursor.offset;
+            let search_start = limit.saturating_sub(start).saturating_sub(1);
+            data.get(usize::try_from(search_start).unwrap_or(usize::MAX)..)
+                .and_then(|tail| tail.iter().position(|byte| *byte == b'\n'))
+                .map_or(data.len(), |at| search_start as usize + at + 1)
+        } else if split {
+            data.iter()
                 .position(|byte| *byte == b'\n')
-                .map_or(data.len().min(BLOCK), |at| at + 1)
+                .map_or(data.len(), |at| at + 1)
         } else {
-            data.len().min(BLOCK)
+            data.len()
         };
-        let seal = split && data[count - 1] == b'\n';
+        let at_record_boundary = data[count - 1] == b'\n';
         encoder.write_all(&data[..count])?;
         reader.stream.consume(count);
         self.cursor.offset += count as u64;
-        if seal {
+        if at_record_boundary
+            && (split || (self.manifest.split_raw && self.cursor.offset - self.manifest.cursor.offset >= limit))
+        {
             self.seal()?;
         }
         Ok(false)
@@ -700,6 +767,18 @@ impl ArchiveStore {
         }
     }
     fn parse(&self, name: &str) -> Option<Candidate> {
+        if let Some((stamp, id)) = closed_segment(&self.config.file_prefix, name) {
+            return Some(Candidate {
+                name: name.into(),
+                day: Date::strptime("%Y-%m-%d", stamp.get(..10)?).ok()?,
+                stage: Stage::Fragment,
+                gzip: false,
+                order: (format!("{stamp}-{id}"), 0),
+            });
+        }
+        if self.config.compression == FileLogCompression::None {
+            return None;
+        }
         let gzip = name.ends_with(".gz");
         let bare = name.strip_suffix(".gz").unwrap_or(name);
         let (stem, extension) = split_extension(&self.config.file_prefix);
@@ -736,7 +815,10 @@ impl ArchiveStore {
             None => (period, 0),
         };
         if segment {
-            DateTime::strptime("%Y-%m-%d-%H-%M-%S", order).ok()?;
+            DateTime::strptime("%Y-%m-%d-%H-%M-%S", order.get(..19)?).ok()?;
+            if let Some(id) = order.get(19..) && !id.is_empty() {
+                uuid::Uuid::parse_str(id.strip_prefix('-')?).ok()?;
+            }
             if sequence == 0 {
                 return None;
             }
@@ -764,6 +846,8 @@ impl ArchiveStore {
             Stage::Daily => self.config.archive.daily_compression_level,
             Stage::Monthly => self.config.archive.monthly_compression_level,
         };
+        let split_raw = stage == Stage::Fragment
+            && closed_segment(&self.config.file_prefix, &sources[0].name).is_some();
         let manifest = Manifest {
             version: 2,
             id,
@@ -777,7 +861,13 @@ impl ArchiveStore {
             cleaned: false,
             cleaned_sources: 0,
             level,
-            volume_size: self.config.archive.monthly_volume_size,
+            volume_size: if split_raw {
+                self.config.max_file_size.unwrap_or(u64::MAX)
+            } else {
+                self.config.archive.monthly_volume_size
+            },
+            split_raw,
+            plain: split_raw && self.config.compression == FileLogCompression::None,
             wait: if stage == Stage::Fragment {
                 None
             } else {
@@ -790,8 +880,11 @@ impl ArchiveStore {
     }
     fn discover(&mut self, now: SystemTime) -> io::Result<()> {
         self.inputs.validate_permissions()?;
-        let (mut blocked, legacy_paths) =
-            legacy::discover(&self.directory, &self.config.file_prefix)?;
+        let (mut blocked, legacy_paths) = if self.config.compression == FileLogCompression::Gzip {
+            legacy::discover(&self.directory, &self.config.file_prefix)?
+        } else {
+            (HashSet::new(), Vec::new())
+        };
         if self.legacy_job.is_none() {
             for path in legacy_paths {
                 if self

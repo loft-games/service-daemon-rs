@@ -33,19 +33,17 @@ failures at WARN.
 Maintainers can find the internal contract in
 [HighPriority feedback control](../architecture/high-priority-feedback.md).
 
-`DaemonLayer` captures tracing events and reads service and trigger IDs from
-the current span. Console and file logging use separate non-blocking broadcast
-queues. Each queue holds `batch_size * 4` events (512 by default). Set the batch
-size with `set_log_batch_size()`, up to `MAX_LOG_BATCH_SIZE`.
-The following SYSTEM-priority services consume these events:
+The subscriber captures each event and its span context once into a shared
+unbounded queue. A background dispatcher drains available events in batches.
+The console formats events with `tracing_subscriber::fmt::layer()` and uses a
+lossy `tracing_appender::NonBlocking` writer on its own stderr thread. When the
+file sink needs capacity, the dispatcher waits after offering the current
+batch to the console. Later console events can therefore be delayed by file
+backpressure.
 
-- **`log_service`** (tag: `__log__`): Renders events to stderr with ANSI colors.
-- **`file_log_service`** (tag: `__file_log__`, feature-gated: `file-logging`): Persists events as JSON lines with the configured time/size rotation policy and optional background gzip archiving.
-- **`topology_collector`** (feature-gated: `diagnostics`): Aggregates causal edges between services for real-time behavioral mapping.
-
-Both logging services drain events in batches. Events sent only to files do not
-use console queue capacity. A consumer that falls behind loses older events
-when its queue fills. Topology diagnostics read from the console queue.
+- **`log_service`** (tag `__log__`) manages the console worker during daemon shutdown and restart.
+- **`file_log_service`** (tag `__file_log__`, feature `file-logging`) forwards JSON lines to its own buffered writer and processes closed files on a separate archive thread.
+- **`topology_collector`** (feature `diagnostics`) reads its own bounded broadcast stream to aggregate causal edges between services.
 
 ### Log levels
 
@@ -57,8 +55,9 @@ including target and span filters. For example,
 and DEBUG elsewhere.
 
 For file output, call `enable_file_logging()` and include `__file_log__` when
-selecting services by tag. With a custom subscriber, `DaemonLayer` forwards
-events to both queues; the subscriber's filters apply to both outputs.
+selecting services by tag. With a custom subscriber, `DaemonLayer` feeds
+the same shared queue for managed console, file and topology outputs. The
+subscriber's filters apply to those outputs.
 
 ### Dispatch permit tracing
 
@@ -129,14 +128,21 @@ try_enable_file_logging(FileLogConfig::default())?;
 ```
 
 Framework and application events are written as JSON lines to `logs/latest.log`.
-The file rotates before the next record would exceed 100MiB (104,857,600 bytes),
-or on the first write after its elapsed-time deadline. The default deadline is
-8 hours with ±5% jitter: 7h36m–8h24m. Each new file gets a new deadline, including
-files opened after size rotation. A record larger than 100MiB stays in one piece.
+The writer checks the time policy after flushing a batch and hands the closed
+file to the archive thread. The default interval is 8 hours with ±5% jitter
+(7h36m–8h24m). Each new active file gets a new deadline. Startup can close an
+expired file and a clean shutdown leaves the active file in place.
 
-An idle file stays open until the next write. Startup rotates an expired,
-nonempty file; shutdown leaves the active file in place. Restart restores the
-saved deadline. File size is read once on open, then counted as bytes are written.
+The archive thread splits a closed raw file at record boundaries. Its default
+soft target is 100 MiB of uncompressed JSON lines per volume. A volume ends
+at the first record boundary at or beyond the target, so an individual record
+stays whole and `latest.log` can grow beyond the target.
+
+On Linux, the rotation thread opens the next raw file when rotation is due.
+The writer switches at a record boundary. The rotation thread flushes and
+closes the old file, then publishes the new file at `latest.log` and makes
+the old one available to the archive thread. Readers opening `latest.log`
+during this handoff still see the prior file until publication.
 
 ### Compression and archives
 
@@ -189,7 +195,7 @@ try_enable_file_logging(config)?;
 ```
 
 Other settings are on `FileLogConfig`: `rotation`, `rotation_jitter` and
-`max_file_size` (`None` disables size rotation). Its `archive` field also holds
+`max_file_size` (`None` keeps a closed raw file in one fragment). Its `archive` field also holds
 `fragment_compression_level`, `daily_compression_level`,
 `monthly_compression_level`, `daily_archive_delay` and `monthly_volume_size`.
 Gzip levels accept 0–9. `rotation_jitter` is a finite ratio in `[0, 1)` and applies
@@ -206,7 +212,8 @@ With the default prefix, files look like this:
 | File | Example |
 | :--- | :--- |
 | Active | `latest.log` |
-| Closed fragment | `latest.segment.2026-11-11-10-30-00.1.log`, then `.log.gz` |
+| Closed raw file | `.latest.log.closed.2026-11-11-10-30-00.<uuid>` |
+| Archive fragment | `latest.segment.2026-11-11-10-30-00-<uuid>.1.log.gz` |
 | Daily archive | `latest.daily.2026-11-11.1.log.gz` |
 | Monthly volume | `latest.monthly.2026-11.part0001.log.gz` |
 
@@ -234,20 +241,34 @@ for transaction and scheduling details.
 ### Errors and output format
 
 `try_enable_file_logging()` returns configuration errors and rejects repeated
-setup. `enable_file_logging()` prints those errors to stderr. If opening the
-appender fails, the service warns and continues with console logging. It does
-not fail daemon startup or restart the SYSTEM logging service.
+setup. `enable_file_logging()` prints those errors to stderr.
 
-File logging is best-effort. A full queue can drop records; write errors and
-broadcast lag are reported on stderr, with cumulative counters where available.
-For required audit persistence, use an external log pipeline with its own
-startup, durability and retention checks. Each active log file must have a single
-program owner; external rotation or truncation is not supported.
+The file service accepts records that pass its filter while admission is open.
+The dispatcher awaits capacity on the bounded file forwarding queue. The file
+forwarding thread serializes events and waits for space on its lossless
+`NonBlocking` writer queue. The writer combines records in a byte buffer
+before writing the active file. The shared ingress queue can grow while
+producers outpace the file writer. `file_log_status().pending_bytes` estimates
+the bytes of admitted file events awaiting writer submission.
 
-Console output uses local timestamps, ANSI colors and flattened fields. File
-output serializes the same `LogEvent` as JSON, with UTC timestamps and no ANSI
-codes. `LogEvent::timestamp` uses `jiff::Timestamp`; its JSON representation
-remains an RFC 3339 UTC string with up to nanosecond precision. Each line has
+The writer retries open, write and rotation errors. The status reports
+`storage_error`, `io_errors` and accepted `unwritten_records` when the writer
+stops. Stderr summarizes changes once per second during operation and gives a
+final summary at shutdown.
+
+Queue admission keeps an event in process memory. A successful flush of the
+write buffer places its JSON line in the OS file cache. Graceful shutdown
+closes admission, drains the pipeline, waits for a Linux rotation already
+in progress and syncs the active file.
+`shutdown_synced` reports completion within the daemon's shutdown budget.
+The archive thread syncs completed archive outputs before deleting a source.
+Process crashes can lose queued records, and a power cut can lose raw file
+writes before sync. Use one program owner for each active log file.
+
+The default console formatter uses tracing's text format and enables ANSI on a
+terminal. File output serializes `LogEvent` with UTC timestamps and no ANSI
+codes. `LogEvent::timestamp` uses `jiff::Timestamp` and produces an RFC 3339
+UTC string with up to nanosecond precision. Each line has
 these keys:
 
 | Key | JSON shape | Presence |
@@ -263,7 +284,9 @@ these keys:
 
 ### Log batch size
 
-The batch size controls the drain cycle and queue capacity:
+The dispatcher drains up to four times the configured batch size at once
+(512 events by default). The same count sizes each bounded output queue and
+the topology broadcast queue.
 
 ```rust
 use std::num::NonZeroUsize;
@@ -459,10 +482,8 @@ Log fields remain diagnostic only. They do not change trigger retry semantics or
 
 ## 4. What to Look For
 
-> [!WARNING]
-> Do **not** add `tracing_subscriber::fmt::layer()` alongside `DaemonLayer`.
-> 1. **Duplication**: The `log_service` already handles console output -- adding `fmt::layer()` will cause every log line to appear twice.
-> 2. **Performance (Blocking)**: `fmt::layer()` is synchronous and can block the async runtime under heavy load. `DaemonLayer` is fully asynchronous, offloading output to the managed `log_service` with internal batching to ensure zero-latency logging even during bursts.
+With a custom subscriber, enable a single console renderer to avoid duplicate
+output. The default subscriber already installs the asynchronous stderr writer.
 
 Once enabled, you will see structured diagnostic signals in your logs:
 

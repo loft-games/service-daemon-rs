@@ -1,7 +1,7 @@
 //! Public file logging policy, independent of worker state.
 use std::time::{Duration, Instant, SystemTime};
 
-/// Time condition for rotation. Size is a separate condition, except for `Never`.
+/// Time policy for handing closed raw files to archive maintenance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RotationPolicy {
     /// Rotate on a local calendar day boundary.
@@ -10,7 +10,7 @@ pub enum RotationPolicy {
     Hourly,
     /// Rotate after an elapsed interval, independently jittered for each file.
     Interval(Duration),
-    /// Disable rotation and archive maintenance, including size rotation.
+    /// Disable time rotation and archive maintenance.
     Never,
 }
 impl Default for RotationPolicy {
@@ -68,7 +68,7 @@ pub struct FileLogConfig {
     pub file_prefix: String,
     pub rotation: RotationPolicy,
     pub compression: FileLogCompression,
-    /// Uncompressed fragment size; `None` disables the size condition.
+    /// Soft uncompressed archive volume size. `None` leaves each closed raw file whole.
     pub max_file_size: Option<u64>,
     /// Symmetric fractional jitter in [0, 1), used only by `Interval`.
     pub rotation_jitter: f64,

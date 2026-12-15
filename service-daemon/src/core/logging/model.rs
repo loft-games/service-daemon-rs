@@ -125,18 +125,13 @@ pub struct LogEvent {
     pub error_chain: Option<String>,
 }
 
-/// Broadcast queue for log events.
-/// Console and file output have separate queues so file-only events cannot fill
-/// the console queue.
+/// Broadcast queue for topology diagnostics.
 pub struct LogQueue {
     pub tx: broadcast::Sender<Arc<LogEvent>>,
 }
 
-/// Default number of events each consumer drains per batch cycle.
-///
-/// This is the sole user-facing knob for log throughput tuning.
-/// Queue capacity is derived automatically as
-/// `batch_size * LOG_QUEUE_BATCH_MULTIPLIER`.
+/// Default basis for the dispatch batch limit and bounded channel capacities.
+/// Both use `batch_size * LOG_QUEUE_BATCH_MULTIPLIER`.
 pub(super) const DEFAULT_BATCH_SIZE: usize = 128;
 
 /// Maximum accepted log batch size.
@@ -231,7 +226,7 @@ mod tests {
 }
 
 /// Global batch size override, set via [`set_log_batch_size()`].
-/// Must be configured before the first call to `get_log_queue()` (which is
+/// Configure before logging initialization or the first call to `get_log_queue()` (which is
 /// triggered by `init_logging()` or the first tracing event).
 static LOG_BATCH_SIZE: OnceLock<NonZeroUsize> = OnceLock::new();
 
@@ -331,9 +326,7 @@ pub(super) fn set_log_batch_size_in(
 /// # Ok::<(), service_daemon::LogBatchSizeError>(())
 /// ```
 pub fn set_log_batch_size(size: NonZeroUsize) -> Result<(), LogBatchSizeError> {
-    let initialized = LOG_QUEUE.get().is_some();
-    #[cfg(feature = "file-logging")]
-    let initialized = initialized || FILE_LOG_QUEUE.get().is_some();
+    let initialized = LOG_QUEUE.get().is_some() || super::dispatch::is_initialized();
     set_log_batch_size_in(&LOG_BATCH_SIZE, initialized, size)
 }
 
@@ -360,12 +353,4 @@ static LOG_QUEUE: OnceLock<LogQueue> = OnceLock::new();
 /// Gets the log queue, initializing it on first call.
 pub(crate) fn get_log_queue() -> &'static LogQueue {
     LOG_QUEUE.get_or_init(LogQueue::default)
-}
-
-#[cfg(feature = "file-logging")]
-static FILE_LOG_QUEUE: OnceLock<LogQueue> = OnceLock::new();
-
-#[cfg(feature = "file-logging")]
-pub(super) fn get_file_log_queue() -> &'static LogQueue {
-    FILE_LOG_QUEUE.get_or_init(LogQueue::default)
 }

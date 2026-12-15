@@ -59,7 +59,7 @@ pub use core::context::{MockContext, MockContextBuilder, SimulationHandle};
 #[cfg(feature = "file-logging")]
 pub use core::logging::{
     FileLogArchiveConfig, FileLogCompression, FileLogConfig, FileLogConfigError, RotationPolicy,
-    enable_file_logging, try_enable_file_logging,
+    FileLogStatus, enable_file_logging, file_log_status, try_enable_file_logging,
 };
 
 // Re-export diagnostics API (Behavioral Topology)

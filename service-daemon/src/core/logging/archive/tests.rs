@@ -5,8 +5,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let directory =
-            std::env::temp_dir().canonicalize().unwrap().join(format!("sd-archive-v2-{}", uuid::Uuid::now_v7()));
+        let directory = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sd-archive-v2-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&directory).unwrap();
         let mut config = FileLogConfig::new(directory.to_string_lossy(), "latest.log");
         config.archive.daily_start_jitter = Duration::ZERO;
@@ -64,7 +66,10 @@ fn select(store: &ArchiveStore, name: &str) -> Source {
         .map(Result::unwrap)
         .find(|entry| entry.file_name() == name)
         .unwrap();
-    store.inputs.select(&store.parse(name).unwrap(), &entry).unwrap()
+    store
+        .inputs
+        .select(&store.parse(name).unwrap(), &entry)
+        .unwrap()
 }
 fn drain(store: &mut ArchiveStore, clock: SystemTime) -> Vec<String> {
     let cancel = AtomicBool::new(false);
@@ -267,11 +272,7 @@ fn pre_jitter_v2_transactions_adopt_persisted_start_delays_once() {
     fixture.gzip(name, b"legacy\n");
     let store = fixture.store();
     let path = store
-        .create(
-            Stage::Daily,
-            "2020-01-01".into(),
-            &[select(&store, name)],
-        )
+        .create(Stage::Daily, "2020-01-01".into(), &[select(&store, name)])
         .unwrap();
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("wait");
@@ -390,17 +391,9 @@ fn malformed_and_unrelated_names_are_not_candidates() {
 }
 #[test]
 fn daily_archive_waits_until_the_active_starting_date_is_closed() {
-    use super::super::rotation::RotatingFileWriter;
-    use parking_lot::Mutex;
-    use std::sync::{Arc, atomic::AtomicUsize};
+    use super::super::rotation::ActiveLogWriter;
     let fixture = Fixture::new();
-    let mut writer = RotatingFileWriter::new(
-        &fixture.config,
-        Arc::new(Mutex::new(None)),
-        Arc::new(AtomicUsize::new(0)),
-        now("2020-01-01"),
-    )
-    .unwrap();
+    let mut writer = ActiveLogWriter::new_at(&fixture.config, now("2020-01-01")).unwrap();
     writer.write_all(b"active\n").unwrap();
     fixture.gzip("latest.segment.2020-01-01-01-00-00.1.log.gz", b"closed\n");
     let mut store = fixture.store();
@@ -857,11 +850,7 @@ fn temporary_write_failure_preserves_sources_and_is_retryable() {
     fixture.gzip(name, b"retained\n");
     let store = fixture.store();
     let path = store
-        .create(
-            Stage::Monthly,
-            "2020-01".into(),
-            &[select(&store, name)],
-        )
+        .create(Stage::Monthly, "2020-01".into(), &[select(&store, name)])
         .unwrap();
     fs::create_dir(path.with_extension("gz.tmp")).unwrap();
     let mut store = fixture.store();
@@ -1224,7 +1213,9 @@ fn archive_input_reads_only_the_snapshot_length() {
         .write_all(b"two\n")
         .unwrap();
     let mut bytes = Vec::new();
-    SourceBytes(file.take(source.length)).read_to_end(&mut bytes).unwrap();
+    SourceBytes(file.take(source.length))
+        .read_to_end(&mut bytes)
+        .unwrap();
     assert_eq!(bytes, b"one\n");
 }
 
@@ -1243,5 +1234,52 @@ fn manifest_without_file_identity_is_updated_during_resume() {
     let manifest: Manifest = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     assert_eq!(manifest.sources[0].identity, expected);
     assert!(manifest.cleaned);
-    assert_eq!(read(&fixture.path("latest.2020-01-01.log.gz")), b"legacy input\n");
+    assert_eq!(
+        read(&fixture.path("latest.2020-01-01.log.gz")),
+        b"legacy input\n"
+    );
+}
+
+#[test]
+fn closed_raw_split_resumes_after_publishing_a_complete_volume() {
+    for compression in [FileLogCompression::None, FileLogCompression::Gzip] {
+        let mut fixture = Fixture::new();
+        fixture.config.compression = compression;
+        fixture.config.max_file_size = Some(64);
+        let id = uuid::Uuid::now_v7();
+        let source = fixture.path(&format!(".latest.log.closed.2020-01-01-00-00-00.{id}"));
+        let large_record = format!("{}\n", "x".repeat(2 * BLOCK));
+        let input = format!("{large_record}{}", "tail\n".repeat(40));
+        fs::write(&source, input.as_bytes()).unwrap();
+
+        let mut store = fixture.store();
+        let cancel = AtomicBool::new(false);
+        let day = now("2020-01-01");
+        for _ in 0..20 {
+            assert!(store.step(day, &cancel).unwrap());
+            if !fixture.files(".segment.").is_empty() {
+                break;
+            }
+        }
+        assert_eq!(fixture.files(".segment.").len(), 1);
+        assert!(source.exists());
+        drop(store);
+
+        let mut store = fixture.store();
+        assert!(drain(&mut store, day).is_empty());
+        let fragments = fixture.files(".segment.");
+        assert!(fragments.len() > 1);
+        let mut recovered = Vec::new();
+        for path in fragments {
+            let volume = if compression == FileLogCompression::Gzip {
+                read(&path)
+            } else {
+                fs::read(&path).unwrap()
+            };
+            assert!(volume.ends_with(b"\n"));
+            recovered.extend(volume);
+        }
+        assert_eq!(recovered, input.as_bytes());
+        assert!(!source.exists());
+    }
 }

@@ -18,8 +18,8 @@ cron = ["dep:croner"]
 # Enable simulation/testing support (MockContext, SimulationOverlay, log drain).
 # This feature excludes debugging utilities from production builds.
 simulation = []
-# Enable JSON file persistence with time/size rotation and three-stage pure-Rust gzip archival
-file-logging = ["dep:flate2", "dep:tracing-appender", "dep:serde_json", "dep:sha2", "dep:winapi-util"]
+# Enable JSON file persistence with time rotation and three-stage pure-Rust gzip archival
+file-logging = ["dep:flate2", "dep:serde_json", "dep:sha2", "dep:winapi-util"]
 # Enable runtime behavioral topology collection and visualization.
 # Gates the topology collector service; message_id generation is always-on.
 diagnostics = []
@@ -31,6 +31,7 @@ service-daemon-macro = { version = "0.1.0-alpha.6", path = "../service-daemon-ma
 tokio = { version = "1.54.1", features = ["full", "tracing"] }
 croner = { version = "5.0.1", optional = true, default-features = false, features = ["std", "jiff"] }
 tracing = "0.1.44"
+tracing-appender = "0.2.5"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 anyhow = "1.0.104"
 thiserror = "2.0.21"
@@ -43,7 +44,6 @@ dashmap = "6.2.1"
 parking_lot = "0.13.0"
 jiff = { version = "1.0.1", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
-tracing-appender = { version = "0.2.5", optional = true }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"], optional = true }
 serde_json = { version = "1.0.154", optional = true }
 petgraph = "0.8.3"

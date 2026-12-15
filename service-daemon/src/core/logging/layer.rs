@@ -3,14 +3,15 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use tracing::{Event, Subscriber, field};
+use tracing::{Event, Subscriber, field, span};
 use tracing_subscriber::layer::{Context, Layer};
 use tracing_subscriber::registry::LookupSpan;
 use uuid::Uuid;
 
 use crate::models::{ServiceInstanceId, service::TriggerInstanceId};
 
-use super::model::{LogEvent, LogLevel, get_log_queue};
+use super::event::{CapturedEvent, CapturedSpan, Fields};
+use super::model::{LogEvent, LogLevel};
 use super::render::{in_log_processing, render_to_stderr};
 
 /// Collects the message and structured fields from a tracing event.
@@ -37,22 +38,19 @@ impl FieldCollector {
 
     /// Builds the final message string.
     /// If structured fields are present, appends them as `{ key=value, ... }`.
-    fn build_message(&self) -> String {
-        if self.fields.is_empty() {
-            self.message.clone()
-        } else {
-            let pairs: Vec<String> = self
-                .fields
-                .iter()
-                .map(|(k, v)| format!("{}={}", k, v))
-                .collect();
-            format!("{} {{ {} }}", self.message, pairs.join(", "))
+    fn build_message(mut self) -> (String, Option<String>) {
+        use std::fmt::Write as _;
+        if !self.fields.is_empty() {
+            self.message.push_str(" { ");
+            for (index, (name, value)) in self.fields.iter().enumerate() {
+                if index != 0 {
+                    self.message.push_str(", ");
+                }
+                let _ = write!(self.message, "{name}={value}");
+            }
+            self.message.push_str(" }");
         }
-    }
-
-    /// Extracts the captured error chain, if any.
-    fn take_error(&mut self) -> Option<String> {
-        self.error_chain.take()
+        (self.message, self.error_chain)
     }
 }
 
@@ -83,11 +81,8 @@ impl tracing::field::Visit for FieldCollector {
     }
 }
 
-/// Sends tracing events to the console and file log queues without blocking.
-///
-/// When reentrancy is detected (i.e., `log_service` emits a tracing event while
-/// processing a log), the event bypasses the queue and is written directly to stderr
-/// to prevent infinite recursion.
+/// Captures events into the shared queue for daemon-managed logging.
+/// A reentrant event during field capture uses the stderr error path.
 ///
 /// # Span Context Extraction
 ///
@@ -101,101 +96,125 @@ impl<S> Layer<S> for DaemonLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: Context<'_, S>,
-    ) {
-        CaptureLayer::Both.on_new_span(attrs, id, ctx);
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
+        CaptureLayer::All.on_new_span(attrs, id, ctx);
+    }
+
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        CaptureLayer::All.on_record(id, values, ctx);
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        CaptureLayer::Both.on_event(event, ctx);
+        CaptureLayer::All.on_event(event, ctx);
     }
 }
 
-/// Routes events to the queues selected by each filtered layer.
-/// `DaemonLayer` uses `Both` for custom subscribers.
 pub(super) enum CaptureLayer {
-    Both,
-    Console,
-    #[cfg(feature = "file-logging")]
-    File,
+    All,
+    DefaultLevels,
 }
 
 impl<S> Layer<S> for CaptureLayer
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
-    /// Captures Span field values (`service_instance_id`, `message_id`, etc.) into the
-    /// Span's extensions on creation. These are later read by `extract_span_ids`
-    /// during event processing.
-    fn on_new_span(
-        &self,
-        attrs: &tracing::span::Attributes<'_>,
-        id: &tracing::span::Id,
-        ctx: Context<'_, S>,
-    ) {
+    fn on_new_span(&self, attrs: &span::Attributes<'_>, id: &span::Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id) {
+            let mut fields = Fields::new(attrs.metadata());
+            attrs.record(&mut fields);
             let mut visitor = SpanFieldVisitor::default();
-            attrs.record(&mut visitor);
+            fields.record(attrs.metadata(), &mut visitor);
+            let mut extensions = span.extensions_mut();
+            extensions.replace(Arc::new(CapturedSpan {
+                metadata: attrs.metadata(),
+                fields,
+            }));
+            extensions.replace(visitor.fields);
+        }
+    }
 
-            if visitor.fields.service_instance_id.is_some()
-                || visitor.fields.message_id.is_some()
-                || visitor.fields.source_service_instance_id.is_some()
-                || visitor.fields.instance_seq.is_some()
-            {
-                // Both output layers can visit the same span, so replace shared fields.
-                span.extensions_mut().replace(visitor.fields);
+    fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            let metadata = span.metadata();
+            let mut update = Fields::new(metadata);
+            values.record(&mut update);
+            let mut extensions = span.extensions_mut();
+            if let Some(previous) = extensions.get_mut::<SpanFields>() {
+                let mut visitor = SpanFieldVisitor {
+                    fields: std::mem::take(previous),
+                };
+                update.record(metadata, &mut visitor);
+                *previous = visitor.fields;
+            }
+            if let Some(snapshot) = extensions.get_mut::<Arc<CapturedSpan>>() {
+                Arc::make_mut(snapshot).fields.merge(update);
             }
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
+        let timestamp = Timestamp::now();
+        let identity = extract_span_ids(&ctx, event);
+        if in_log_processing() {
+            render_to_stderr(&identity.project(event, timestamp));
+            return;
+        }
+        let Some(dispatcher) = super::dispatch::dispatcher() else {
+            return;
+        };
+        let common = matches!(self, Self::All) || *event.metadata().level() <= tracing::Level::INFO;
         let metadata = event.metadata();
+        let mut fields = Fields::new(metadata);
+        // A user-provided Debug or Display implementation can emit another event.
+        let _processing = super::render::LogProcessingGuard::enter();
+        event.record(&mut fields);
+        let scope = if common {
+            ctx.event_scope(event)
+                .into_iter()
+                .flat_map(|scope| scope.from_root())
+                .filter_map(|span| span.extensions().get::<Arc<CapturedSpan>>().cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        dispatcher.submit(CapturedEvent {
+            metadata,
+            timestamp,
+            fields,
+            scope,
+            console: common,
+            diagnostics: common,
+            identity,
+        });
+    }
+}
 
+pub(super) struct EventIdentity {
+    service_instance_id: Option<ServiceInstanceId>,
+    source_service_instance_id: Option<ServiceInstanceId>,
+    message_id: Option<Uuid>,
+    trigger_instance_id: Option<TriggerInstanceId>,
+}
+
+impl EventIdentity {
+    pub fn project(&self, event: &Event<'_>, timestamp: Timestamp) -> LogEvent {
+        let metadata = event.metadata();
         let mut collector = FieldCollector::new();
         event.record(&mut collector);
-        let message = collector.build_message();
-        let error_chain = collector.take_error();
-
-        let (service_instance_id, source_service_instance_id, message_id, trigger_instance_id) =
-            extract_span_ids(&ctx, event);
-
-        let log_event = Arc::new(LogEvent {
-            timestamp: Timestamp::now(),
+        let (message, error_chain) = collector.build_message();
+        LogEvent {
+            timestamp,
             level: LogLevel::from_tracing(metadata.level()),
             target: Cow::Borrowed(metadata.target()),
             message,
             module_path: metadata.module_path().map(Cow::Borrowed),
             file: metadata.file().map(Cow::Borrowed),
             line: metadata.line(),
-            service_instance_id,
-            source_service_instance_id,
-            message_id,
-            trigger_instance_id,
+            service_instance_id: self.service_instance_id,
+            source_service_instance_id: self.source_service_instance_id,
+            message_id: self.message_id,
+            trigger_instance_id: self.trigger_instance_id,
             error_chain,
-        });
-
-        // Avoid feeding log-processing events back into either queue.
-        if in_log_processing() {
-            #[cfg(feature = "file-logging")]
-            if matches!(self, Self::File) {
-                return;
-            }
-            render_to_stderr(&log_event);
-            return;
-        }
-
-        #[cfg(feature = "file-logging")]
-        if matches!(self, Self::Both | Self::File) {
-            let _ = super::model::get_file_log_queue()
-                .tx
-                .send(Arc::clone(&log_event));
-        }
-        if matches!(self, Self::Both | Self::Console) {
-            let _ = get_log_queue().tx.send(log_event);
         }
     }
 }
@@ -209,15 +228,7 @@ where
 ///
 /// The walk proceeds from innermost (current) to outermost Span, returning
 /// the first value found for each field.
-fn extract_span_ids<S>(
-    ctx: &Context<'_, S>,
-    event: &Event<'_>,
-) -> (
-    Option<ServiceInstanceId>,
-    Option<ServiceInstanceId>,
-    Option<Uuid>,
-    Option<TriggerInstanceId>,
-)
+fn extract_span_ids<S>(ctx: &Context<'_, S>, event: &Event<'_>) -> EventIdentity
 where
     S: Subscriber + for<'a> LookupSpan<'a>,
 {
@@ -278,12 +289,12 @@ where
         }
     }
 
-    (
+    EventIdentity {
         service_instance_id,
-        source_service_instance_id.filter(|id| !id.as_uuid().is_nil()),
+        source_service_instance_id: source_service_instance_id.filter(|id| !id.as_uuid().is_nil()),
         message_id,
         trigger_instance_id,
-    )
+    }
 }
 
 /// Storage for extracted span field values, attached to each Span via extensions.

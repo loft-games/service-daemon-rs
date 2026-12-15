@@ -1,20 +1,16 @@
 //! Internal benchmark fixtures; no production API is exposed for benchmarking.
 use super::{
     archive::ArchiveStore,
-    file_config::{FileLogCompression, FileLogConfig},
-    rotation::RotatingFileWriter,
+    file_config::{FileLogCompression, FileLogConfig, RotationPolicy},
+    rotation::ActiveLogWriter,
 };
 use criterion::{BatchSize, Criterion, Throughput};
-use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize},
-    },
+    sync::atomic::AtomicBool,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -23,8 +19,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().canonicalize().unwrap().join(format!("sd-logging-benchmark-{}", uuid::Uuid::now_v7()));
+        let path = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("sd-logging-benchmark-{}", uuid::Uuid::now_v7()));
         fs::create_dir_all(&path).unwrap();
         let mut config = FileLogConfig::new(path.to_string_lossy(), "latest.log");
         // Measure processing work, excluding deliberate scheduling delays.
@@ -36,14 +34,8 @@ impl Fixture {
     fn path(&self, name: &str) -> PathBuf {
         PathBuf::from(&self.config.directory).join(name)
     }
-    fn writer(&self) -> RotatingFileWriter {
-        RotatingFileWriter::new(
-            &self.config,
-            Arc::new(Mutex::new(None)),
-            Arc::new(AtomicUsize::new(0)),
-            SystemTime::now(),
-        )
-        .unwrap()
+    fn writer(&self) -> ActiveLogWriter {
+        ActiveLogWriter::new(&self.config).unwrap()
     }
 }
 impl Drop for Fixture {
@@ -70,41 +62,37 @@ pub(crate) fn run(criterion: &mut Criterion) {
     let batch_lines = (1024_usize * 1024).div_ceil(record.len());
     let mut group = criterion.benchmark_group("file_logging/write");
     group.throughput(Throughput::Bytes((record.len() * batch_lines) as u64));
-    for (name, size) in [
-        ("time_only", None),
-        ("time_and_size", Some(100 * 1024 * 1024)),
-    ] {
-        group.bench_function(name, |bench| {
-            bench.iter_batched(
-                || {
-                    let mut fixture = Fixture::new();
-                    fixture.config.max_file_size = size;
-                    let writer = fixture.writer();
-                    (fixture, writer)
-                },
-                |(fixture, mut writer)| {
-                    for _ in 0..batch_lines {
-                        writer.write_all(&record).unwrap();
-                    }
-                    (fixture, writer)
-                },
-                BatchSize::PerIteration,
-            )
-        });
-    }
-    group.finish();
-    let mut group = criterion.benchmark_group("file_logging/rotation");
-    group.bench_function("close_sync_rename_reopen", |bench| {
+    group.bench_function("buffered", |bench| {
         bench.iter_batched(
             || {
-                let mut fixture = Fixture::new();
-                fixture.config.max_file_size = Some(record.len() as u64);
-                let mut writer = fixture.writer();
-                writer.write_all(&record).unwrap();
+                let fixture = Fixture::new();
+                let writer = BufWriter::with_capacity(1024 * 1024, fixture.writer());
                 (fixture, writer)
             },
             |(fixture, mut writer)| {
+                for _ in 0..batch_lines {
+                    writer.write_all(&record).unwrap();
+                }
+                writer.flush().unwrap();
+                (fixture, writer)
+            },
+            BatchSize::PerIteration,
+        )
+    });
+    group.finish();
+    let mut group = criterion.benchmark_group("file_logging/rotation");
+    group.bench_function("close_rename_reopen", |bench| {
+        bench.iter_batched(
+            || {
+                let mut fixture = Fixture::new();
+                fixture.config.rotation = RotationPolicy::Hourly;
+                let now = SystemTime::now();
+                let mut writer = ActiveLogWriter::new_at(&fixture.config, now).unwrap();
                 writer.write_all(&record).unwrap();
+                (fixture, writer, now)
+            },
+            |(fixture, mut writer, now)| {
+                writer.rotate_at(now + Duration::from_secs(7200)).unwrap();
                 (fixture, writer)
             },
             BatchSize::PerIteration,
@@ -214,19 +202,28 @@ fn write_100mib_fragment() -> Fixture {
     let mut line = b"{\"message\":\"".to_vec();
     line.resize(1021, b'x');
     line.extend_from_slice(b"\"}\n");
-    let mut writer = fixture.writer();
+    fixture.config.rotation = RotationPolicy::Hourly;
+    let now = SystemTime::now();
+    let writer = ActiveLogWriter::new_at(&fixture.config, now).unwrap();
+    let mut writer = BufWriter::with_capacity(1024 * 1024, writer);
     for _ in 0..(100 * 1024) {
         writer.write_all(&line).unwrap();
     }
     writer.write_all(b"next\n").unwrap();
+    writer.flush().unwrap();
+    writer.get_mut().rotate_at(now + Duration::from_secs(7200)).unwrap();
     drop(writer);
+    let mut store = ArchiveStore::new(&fixture.config).unwrap();
+    let cancel = AtomicBool::new(false);
+    while store.step(now, &cancel).unwrap() {}
     let fragment = fs::read_dir(&fixture.config.directory)
         .unwrap()
         .flatten()
-        .find(|entry| entry.file_name().to_string_lossy().contains(".segment."))
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".1.log"))
         .unwrap();
     assert_eq!(fragment.metadata().unwrap().len(), 100 * 1024 * 1024);
     fs::remove_file(fragment.path()).unwrap();
+    fixture.config.compression = FileLogCompression::Gzip;
     fixture
 }
 

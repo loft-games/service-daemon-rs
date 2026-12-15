@@ -20,7 +20,10 @@ fn default_and_explicit_filters_apply_to_both_outputs() -> anyhow::Result<()> {
                 .build();
             daemon.run().await;
             {
-                let span = tracing::info_span!("wire_test", message_id = "019fe746-6158-7403-82c9-ac8b7e502cb3");
+                let outer = tracing::info_span!("wire_outer", peer = "adapter");
+                let _outer = outer.enter();
+                let span = tracing::info_span!("wire_test", route = tracing::field::Empty, message_id = "019fe746-6158-7403-82c9-ac8b7e502cb3");
+                span.record("route", "after-record");
                 let _entered = span.enter();
                 tracing::trace!(target: "adapter_connection::wire", payload = %"AB".repeat(1024), "{TRACE_MARKER}");
                 tracing::debug!(target: "adapter_connection::wire", "{DEBUG_MARKER}");
@@ -76,6 +79,18 @@ fn default_and_explicit_filters_apply_to_both_outputs() -> anyhow::Result<()> {
             usize::from(console_debug)
         );
         assert_eq!(console.matches(INFO_MARKER).count(), 1);
+        let info_line = console
+            .lines()
+            .find(|line| line.contains(INFO_MARKER))
+            .expect("console INFO");
+        assert!(
+            info_line.contains("wire_outer") && info_line.contains("peer=\"adapter\""),
+            "{info_line}"
+        );
+        assert!(
+            info_line.contains("wire_test") && info_line.contains("route=\"after-record\""),
+            "{info_line}"
+        );
         let mut contents = String::new();
         for entry in fs::read_dir(&directory)? {
             let path = entry?.path();

@@ -189,6 +189,7 @@ async fn wait_for_size_records(directory: &Path, prefix: &str, marker: &str) -> 
         // Gzip publication and source deletion are separate archive steps.
         // Wait for cleanup before shutdown can leave both copies to count.
         Ok(records_persisted
+            && matching(directory, ".closed.")?.is_empty()
             && matching(directory, ".segment.")?.iter().all(|fragment| {
                 fragment
                     .extension()
@@ -207,6 +208,8 @@ fn run_child_scenario(mode: &str, directory: &Path) -> anyhow::Result<()> {
         "custom" => FileLogConfig::new(directory.to_string_lossy(), "application.log"),
         "size" => FileLogConfig {
             max_file_size: Some(512),
+            rotation: RotationPolicy::Interval(Duration::from_millis(100)),
+            rotation_jitter: 0.0,
             ..FileLogConfig::new(directory.to_string_lossy(), "latest.log")
         },
         "custom-bare" => FileLogConfig::new(directory.to_string_lossy(), "app"),
@@ -300,6 +303,8 @@ fn run_child_scenario(mode: &str, directory: &Path) -> anyhow::Result<()> {
                 tracing::info!(target: "file_logging.archive.integration", "{drain_marker}");
             }
             if mode == "size" {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                tracing::info!("archive_test_time_boundary");
                 wait_for_size_records(directory, &prefix, &drain_marker).await?;
             } else {
                 let marker_wait = format!("marker {drain_marker} in {}", directory.display());
@@ -479,7 +484,7 @@ fn none_rotates_without_archiving_and_never_disables_both_conditions() -> anyhow
 }
 
 #[test]
-fn size_rotation_keeps_each_queued_json_record_intact() -> anyhow::Result<()> {
+fn background_splitting_keeps_each_queued_json_record_intact() -> anyhow::Result<()> {
     let directory = temporary_directory("size");
     fs::create_dir_all(&directory)?;
     let output = run_child("size", &directory);
