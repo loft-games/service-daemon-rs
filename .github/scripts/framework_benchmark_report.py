@@ -23,9 +23,17 @@ POLICY_CASES = tuple(
     for case in ("idle", "active_1", "active_32", "active_256", "active_1_standard_history_256x8")
     for level in ("info", "debug")
 )
+FILE_LOGGING_CASES = (
+    "file_logging/write/buffered",
+    "file_logging/rotation/close_rename_reopen",
+    "file_logging/gzip/level_1",
+    "file_logging/gzip/level_6",
+    "file_logging/gzip/level_9",
+)
 EXPECTED = {
     "default": COMMON_CASES,
     "high-priority": COMMON_CASES + ("observation/high_priority_steady",) + POLICY_CASES,
+    "file-logging": FILE_LOGGING_CASES,
 }
 
 
@@ -84,7 +92,11 @@ def capture(root):
         "cpu": output("lscpu"),
         "lockfile_sha256": hashlib.sha256(Path("Cargo.lock").read_bytes()).hexdigest(),
         "configuration": "bench profile; cfg(test)=true; Criterion default sampling parameters",
-        "features": {"default": "default", "high-priority": "default + high-priority"},
+        "features": {
+            "default": "default",
+            "high-priority": "default + high-priority",
+            "file-logging": "default + file-logging",
+        },
         "ci": {key: os.environ.get(key, "") for key in (
             "GITHUB_SHA", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_RUN_ID",
             "GITHUB_RUN_ATTEMPT", "RUNNER_OS", "RUNNER_ARCH", "ImageOS", "ImageVersion",
@@ -164,11 +176,16 @@ def main():
     parser.add_argument("root", type=Path)
     parser.add_argument("--default-status", default="unknown")
     parser.add_argument("--high-priority-status", default="unknown")
+    parser.add_argument("--file-logging-status", default="unknown")
     args = parser.parse_args()
     if args.mode == "capture":
         capture(args.root)
         return 0
-    return report(args.root, {"default": args.default_status, "high-priority": args.high_priority_status})
+    return report(args.root, {
+        "default": args.default_status,
+        "high-priority": args.high_priority_status,
+        "file-logging": args.file_logging_status,
+    })
 
 
 if __name__ == "__main__":

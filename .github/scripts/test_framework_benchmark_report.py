@@ -21,6 +21,13 @@ POLICY_CASES = [
     for case in ("idle", "active_1", "active_32", "active_256", "active_1_standard_history_256x8")
     for level in ("info", "debug")
 ]
+FILE_LOGGING_CASES = [
+    "file_logging/write/buffered",
+    "file_logging/rotation/close_rename_reopen",
+    "file_logging/gzip/level_1",
+    "file_logging/gzip/level_6",
+    "file_logging/gzip/level_9",
+]
 
 
 class ReportTests(unittest.TestCase):
@@ -30,8 +37,11 @@ class ReportTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.summary = self.root / "summary.md"
         self.write(self.root / "metadata.json", {"commit": "fixture-commit"})
-        for config in ("default", "high-priority"):
-            cases = CASES + (["observation/high_priority_steady"] + POLICY_CASES if config == "high-priority" else [])
+        for config, cases in (
+            ("default", CASES),
+            ("high-priority", CASES + ["observation/high_priority_steady"] + POLICY_CASES),
+            ("file-logging", FILE_LOGGING_CASES),
+        ):
             for case in cases:
                 directory = self.root / config / case / "new"
                 self.write(directory / "benchmark.json", {"full_id": case})
@@ -48,10 +58,11 @@ class ReportTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(value), encoding="utf-8")
 
-    def run_report(self, default_status="success"):
+    def run_report(self, default_status="success", file_logging_status="success"):
         return subprocess.run(
             [sys.executable, str(SCRIPT), "report", str(self.root),
-             "--default-status", default_status, "--high-priority-status", "success"],
+             "--default-status", default_status, "--high-priority-status", "success",
+             "--file-logging-status", file_logging_status],
             env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.summary)},
             capture_output=True, text=True, check=False,
         )
@@ -64,6 +75,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Overall result: **PASS**", report)
         self.assertIn("7/7", report)
         self.assertIn("18/18", report)
+        self.assertIn("file-logging: PASS — 5/5", report)
+        self.assertIn("| file_logging/rotation/close_rename_reopen |", report)
         self.assertIn("10.000", report)
         self.assertIn("95%", report)
         self.assertIn("fixture-commit", report)
@@ -79,6 +92,15 @@ class ReportTests(unittest.TestCase):
     def test_command_failure_is_not_hidden_by_complete_files(self):
         self.assertNotEqual(self.run_report("failure").returncode, 0)
         self.assertIn("command: failure", self.summary.read_text())
+
+    def test_file_logging_command_failure_is_not_hidden_by_complete_files(self):
+        self.assertNotEqual(self.run_report(file_logging_status="failure").returncode, 0)
+        self.assertIn("file-logging: FAILED — 5/5", self.summary.read_text())
+
+    def test_missing_file_logging_case_fails(self):
+        (self.root / "file-logging" / FILE_LOGGING_CASES[-1] / "new/estimates.json").unlink()
+        self.assertNotEqual(self.run_report().returncode, 0)
+        self.assertIn("file-logging: FAILED — 4/5", self.summary.read_text())
 
     def test_missing_policy_case_fails(self):
         (self.root / "high-priority" / POLICY_CASES[-1] / "new/estimates.json").unlink()

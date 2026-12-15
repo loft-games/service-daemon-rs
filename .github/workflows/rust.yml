@@ -89,12 +89,24 @@ jobs:
         env:
           CRITERION_HOME: ${{ env.BENCH_REPORT_ROOT }}/high-priority
         run: cargo bench --locked -p service-daemon --bench framework --features high-priority -- --noplot 2>&1 | tee "$BENCH_REPORT_ROOT/high-priority.log"
+      - name: Smoke file logging benchmarks
+        id: smoke_file_logging
+        if: ${{ !cancelled() && steps.environment.outcome == 'success' }}
+        run: cargo bench --locked -p service-daemon --bench framework --features file-logging -- file_logging/ --test
+      - name: Measure file logging benchmarks
+        id: measure_file_logging
+        if: ${{ !cancelled() && steps.smoke_file_logging.outcome == 'success' }}
+        timeout-minutes: 10
+        env:
+          CRITERION_HOME: ${{ env.BENCH_REPORT_ROOT }}/file-logging
+        run: cargo bench --locked -p service-daemon --bench framework --features file-logging -- file_logging/ --noplot 2>&1 | tee "$BENCH_REPORT_ROOT/file-logging.log"
       - name: Publish benchmark summary
         if: always()
         run: |
           python3 .github/scripts/framework_benchmark_report.py report "$BENCH_REPORT_ROOT" \
             --default-status '${{ steps.measure_default.outcome }}' \
-            --high-priority-status '${{ steps.measure_hp.outcome }}'
+            --high-priority-status '${{ steps.measure_hp.outcome }}' \
+            --file-logging-status '${{ steps.measure_file_logging.outcome }}'
       - name: Upload benchmark report and raw results
         if: always()
         uses: actions/upload-artifact@v6

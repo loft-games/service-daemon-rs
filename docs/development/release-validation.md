@@ -123,15 +123,17 @@ test-build operation baselines, not exact default-production timings. The
 startup banner records test/HighPriority/debug configuration; compare like builds.
 
 The `Rust CI` workflow has a dedicated Linux `Framework benchmarks` job. It runs
-separately from `Check` and `Test`, and compiles, smoke-runs, then fully measures
-the default and HighPriority configurations. The two measurements run sequentially
-on the job's runner. Equivalent local build and smoke commands are:
+separately from `Check` and `Test` and measures default, HighPriority, and file
+logging cases sequentially on the same runner. Each configuration is smoke-tested
+before measurement. The file logging run enables `file-logging` and selects the
+`file_logging/` groups. These commands reproduce the build and smoke steps locally.
 
 ```bash
 cargo bench -p service-daemon --bench framework --no-run
 cargo bench -p service-daemon --bench framework -- --test
 cargo bench -p service-daemon --bench framework --features high-priority --no-run
 cargo bench -p service-daemon --bench framework --features high-priority -- --test
+cargo bench -p service-daemon --bench framework --features file-logging -- file_logging/ --test
 ```
 
 Open **Actions → Rust CI → a run → Summary** for the benchmark tables. Each table
@@ -142,7 +144,8 @@ normal PR run), toolchain, lockfile hash, CPU, OS and feature configuration.
 
 Download `framework-benchmarks-<run-id>-<attempt>` from the run's **Artifacts** for
 `report.md`, `metadata.json`, command logs, and raw Criterion JSON in separate
-`default/` and `high-priority/` directories. Artifacts are retained for 30 days.
+`default/`, `high-priority/`, and `file-logging/` directories. Artifacts are retained
+for 30 days.
 CI uses `--locked` and `--noplot`; Markdown and JSON are the published reports.
 
 Failed commands, missing cases, or malformed result files fail the job. The
@@ -160,7 +163,7 @@ and failure-path tests run without Cargo:
 python3 -B -m unittest discover -s .github/scripts -p 'test_framework_benchmark_report.py'
 ```
 
-There are seven default measurement points and eighteen with HighPriority enabled:
+There are seven default cases, eighteen HighPriority cases, and five file logging cases.
 
 | Group | Cases | Measurement contract |
 | :--- | :--- | :--- |
@@ -168,6 +171,9 @@ There are seven default measurement points and eighteen with HighPriority enable
 | `diagnostics_snapshot` | 1, 32, 256 instances | One Standard generation and 128 observations per instance. Include full snapshot creation, consumption and destruction; exclude fixture construction, concurrent writes and serialization. These sizes are measurement points, not recommended capacities. |
 | `provider_resolve` | `immutable_warm`, `managed_warm`, `arc_clone_drop_reference` | Independent daemon resource scopes with pre-initialized `u64` slots and real managed promotion. Reuse a current-thread runtime and enter the daemon scope before the timed loop; measure the scoped resolution bridge and returned Arc consumption/destruction, not initialization or per-operation runtime construction. The Arc clone/drop case is a reference, not a required target. Earlier direct-StateManager measurements are not equivalent to this scoped path. |
 | `high_priority_policy` | Idle, 1/32/256 active HP instances, and 1 HP instance alongside 256 Standard instances with 8 generations each; INFO and DEBUG filters | Complete synchronous policy evaluation with healthy, unchanged samples and production policy. Includes diagnostic reads, candidate checks, facts updates and tracing to a discard sink. Excludes the daemon mutex acquisition/wait, timer wakeup, concurrent sampling, async log queues and file I/O. |
+| `file_logging/write` | `buffered` | Write about 1 MiB of complete records through the buffered active-file writer and flush the buffer. |
+| `file_logging/rotation` | `close_rename_reopen` | Measure the synchronous active-file rotation operation. The Linux background handoff is measured by the separate `unified_logging_stress` fixture. |
+| `file_logging/gzip` | Levels 1, 6 and 9 | Encode about 1 MiB of JSON lines with an in-memory gzip output. |
 
 Fixture assertions run outside timing, also in smoke mode: aggregate counts must
 match at generation/service/lane levels, the HP window must stay bounded, snapshot
