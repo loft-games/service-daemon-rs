@@ -24,6 +24,7 @@ const CHILD_MODE: &str = "SD_FILE_LOG_ARCHIVE_CHILD";
 const CHILD_DIR: &str = "SD_FILE_LOG_ARCHIVE_DIR";
 const TEST_NAME: &str = "file_logging_archive_lifecycle";
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const MIN_SIZE_TEST_FRAGMENTS: usize = 2;
 const SERVICE_INSTANCE_ID: &str = "019fe746-6158-7403-82c9-ac72cad515ec";
 const SOURCE_SERVICE_INSTANCE_ID: &str = "019fe746-6158-7403-82c9-ac6ccaa91ef5";
 const MESSAGE_ID: &str = "019fe746-6158-7403-82c9-ac8b7e502cb3";
@@ -178,7 +179,7 @@ fn marker_persisted(directory: &Path, prefix: &str, marker: &str) -> anyhow::Res
 
 async fn wait_for_size_records(directory: &Path, prefix: &str, marker: &str) -> anyhow::Result<()> {
     let description = format!(
-        "record drain and archive cleanup in {}",
+        "record drain and at least {MIN_SIZE_TEST_FRAGMENTS} completed fragments in {}",
         directory.display()
     );
     let mut records_persisted = false;
@@ -188,9 +189,11 @@ async fn wait_for_size_records(directory: &Path, prefix: &str, marker: &str) -> 
         }
         // Gzip publication and source deletion are separate archive steps.
         // Wait for cleanup before shutdown can leave both copies to count.
+        let fragments = matching(directory, ".segment.")?;
         Ok(records_persisted
+            && fragments.len() >= MIN_SIZE_TEST_FRAGMENTS
             && matching(directory, ".closed.")?.is_empty()
-            && matching(directory, ".segment.")?.iter().all(|fragment| {
+            && fragments.iter().all(|fragment| {
                 fragment
                     .extension()
                     .is_some_and(|extension| extension == "gz")
@@ -536,7 +539,7 @@ fn background_splitting_keeps_each_queued_json_record_intact() -> anyhow::Result
     let output = run_child("size", &directory);
     assert_child_success(&output);
     let fragments = matching(&directory, ".segment.")?;
-    assert!(fragments.len() > 1);
+    assert!(fragments.len() >= MIN_SIZE_TEST_FRAGMENTS);
     let mut markers = 0;
     for path in fragments
         .into_iter()
@@ -569,7 +572,7 @@ fn background_splitting_keeps_each_queued_json_record_intact() -> anyhow::Result
 }
 
 #[tokio::test]
-async fn size_record_drain_waits_for_archive_source_cleanup() -> anyhow::Result<()> {
+async fn size_record_drain_waits_for_multiple_archives_and_source_cleanup() -> anyhow::Result<()> {
     let directory = temporary_directory("size-drain");
     fs::create_dir_all(&directory)?;
     let active = directory.join("latest.log");
@@ -580,6 +583,21 @@ async fn size_record_drain_waits_for_archive_source_cleanup() -> anyhow::Result<
     )?;
     let fragment = directory.join("latest.segment.2020-01-01-01-00-00.1.log");
     let body = "{\"message\":\"archive_test_marker { index=0 }\"}\n";
+    write_old_gzip_fragment(&fragment.with_extension("log.gz"), body)?;
+
+    // A flush can persist the marker before the rotation worker closes the
+    // next source. There may be too few archives and no sources to clean up yet.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            wait_for_size_records(&directory, "latest.log", drain_marker),
+        )
+        .await
+        .is_err(),
+        "drain finished before a second archive was published"
+    );
+
+    let fragment = directory.join("latest.segment.2020-01-01-01-00-00.2.log");
     fs::write(&fragment, body)?;
     write_old_gzip_fragment(&fragment.with_extension("log.gz"), body)?;
 
