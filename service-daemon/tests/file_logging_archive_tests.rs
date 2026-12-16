@@ -234,6 +234,12 @@ fn run_child_scenario(mode: &str, directory: &Path) -> anyhow::Result<()> {
             compression: FileLogCompression::Gzip,
             ..FileLogConfig::default()
         },
+        #[cfg(unix)]
+        "handoff-recovery" => FileLogConfig {
+            rotation: RotationPolicy::Never,
+            compression: FileLogCompression::None,
+            ..FileLogConfig::new(directory.to_string_lossy(), "latest.log")
+        },
         _ => anyhow::bail!("unknown file logging child mode {mode:?}"),
     };
 
@@ -430,6 +436,46 @@ fn stale_active_file_is_rotated_and_same_interval_restart_only_appends() -> anyh
         serde_json::from_slice(&fs::read(directory.join(".latest.log.active.json"))?)?;
     assert_eq!(state_before, state_after);
     assert_active_markers(&directory.join("latest.log"), 2)?;
+    fs::remove_dir_all(directory)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_recovers_an_interrupted_two_rename_handoff() -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = temporary_directory("handoff-recovery");
+    fs::create_dir_all(&directory)?;
+    assert_child_success(&run_child("handoff-recovery", &directory));
+
+    let active = directory.join("latest.log");
+    let closed = directory.join(".latest.log.closed.interrupted");
+    let staged = directory.join(".latest.log.staged.interrupted");
+    let state_path = directory.join(".latest.log.active.json");
+    let mut journal: serde_json::Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+    let mut next = journal.clone();
+    next["id"] = serde_json::json!(uuid::Uuid::now_v7());
+    let previous = fs::read(&active)?;
+    let staged_record = b"{\"message\":\"staged before restart\"}\n";
+    fs::write(&staged, staged_record)?;
+    let staged_inode = fs::metadata(&staged)?.ino();
+    journal["pending"] = serde_json::json!(".latest.log.closed.interrupted");
+    journal["next"] = next.clone();
+    journal["staged_inode"] = serde_json::json!(staged_inode);
+    fs::write(&state_path, serde_json::to_vec(&journal)?)?;
+    fs::rename(&active, &closed)?;
+
+    assert_child_success(&run_child("handoff-recovery", &directory));
+    assert_eq!(fs::read(&closed)?, previous);
+    assert!(fs::read(&active)?.starts_with(staged_record));
+    assert_active_markers(&active, 1)?;
+    assert_eq!(fs::metadata(&active)?.ino(), staged_inode);
+    assert!(!staged.exists());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&state_path)?)?,
+        next
+    );
     fs::remove_dir_all(directory)?;
     Ok(())
 }

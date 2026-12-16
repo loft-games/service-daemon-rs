@@ -15,7 +15,7 @@ pub(super) fn rotation(elapsed: Duration) {
     ROTATIONS.fetch_add(1, Relaxed);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub(super) fn retirement(elapsed: Duration) {
     RETIREMENT_NS.fetch_max(elapsed.as_nanos() as u64, Relaxed);
 }

@@ -158,13 +158,13 @@ fn run_archive_worker(
 }
 
 use super::rotation::ActiveLogWriter;
-#[cfg(target_os = "linux")]
-use super::rotation::linux::LinuxRotation;
+#[cfg(unix)]
+use super::rotation::unix::UnixRotation;
 
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const FILE_WRITE_BUFFER: usize = 1024 * 1024;
 const FINISH: &[u8] = b"\0"; // Cannot be a JSONL record.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const ROTATE: &[u8] = b"\0\x01";
 static FILE_LOG_QUEUE: ParkingMutex<Option<Arc<FileLogQueue>>> = ParkingMutex::new(None);
 
@@ -206,7 +206,7 @@ pub(super) fn current_file_queue() -> Option<Arc<FileLogQueue>> {
 
 enum QueuedEvent {
     Record(Arc<CapturedEvent>, usize),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Rotate,
 }
 
@@ -269,7 +269,7 @@ impl FileLogQueue {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn wake_rotation(&self) {
         if let Some(sender) = &self.state.lock().sender {
             // Queued records also wake the writer when this queue is full.
@@ -360,13 +360,13 @@ struct FileSink {
     buffered_records: u64,
     finished: Option<std::sync::mpsc::Sender<()>>,
     failed: bool,
-    #[cfg(target_os = "linux")]
-    rotation: Option<LinuxRotation>,
+    #[cfg(unix)]
+    rotation: Option<UnixRotation>,
 }
 
 impl FileSink {
     fn flush_records(&mut self, rotate: bool) -> io::Result<()> {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if rotate
             && let Some(rotation) = &mut self.rotation
             && let Err(error) = rotation.poll(&mut self.writer, &mut self.buffered_records)
@@ -383,7 +383,7 @@ impl FileSink {
         self.queue
             .confirm_written(std::mem::take(&mut self.buffered_records));
         if rotate {
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if self.rotation.is_some() {
                 return Ok(());
             }
@@ -393,12 +393,12 @@ impl FileSink {
     }
 
     fn finish(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let rotate = self.rotation.is_none();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let rotate = true;
         let flushed = !self.failed && self.flush_records(rotate).is_ok();
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let retired = self.rotation.take().is_none_or(|rotation| {
             if let Err(error) = rotation.finish() {
                 self.queue.record_error(&error);
@@ -406,7 +406,7 @@ impl FileSink {
             }
             true
         });
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(unix))]
         let retired = true;
         if flushed && retired {
             let synced = self.queue.retry_io(|| self.writer.get_ref().sync_all());
@@ -425,7 +425,7 @@ impl Write for FileSink {
             self.finish();
             return Ok(length);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if bytes == ROTATE {
             self.flush()?;
             return Ok(length);
@@ -498,10 +498,10 @@ fn run_file_writer(
     } else {
         None
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     let rotation = if config.rotation != RotationPolicy::Never {
         let archive_tx = archive_worker.as_ref().map(|worker| worker.tx.clone());
-        match LinuxRotation::start(config.clone(), Arc::clone(queue), move || {
+        match UnixRotation::start(config.clone(), Arc::clone(queue), move || {
             if let Some(tx) = &archive_tx {
                 let _ = tx.try_send(ArchiveCommand::Maintain {
                     now: SystemTime::now(),
@@ -533,7 +533,7 @@ fn run_file_writer(
             buffered_records: 0,
             finished: Some(finish_tx),
             failed: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             rotation,
         });
 
@@ -548,7 +548,7 @@ fn run_file_writer(
                 }
                 result
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             QueuedEvent::Rotate => appender.write_all(ROTATE),
         };
         if let Err(error) = written {
@@ -713,7 +713,7 @@ mod tests {
         (directory, config)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn ready_rotation_wakes_an_idle_file_writer() -> anyhow::Result<()> {
         let (directory, mut config) = fixture();
@@ -722,7 +722,7 @@ mod tests {
         config.rotation_jitter = 0.0;
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
         let queue = Arc::new(FileLogQueue::new(sender));
-        let mut rotation = LinuxRotation::start(config.clone(), Arc::clone(&queue), || {})?;
+        let mut rotation = UnixRotation::start(config.clone(), Arc::clone(&queue), || {})?;
         let mut writer = BufWriter::new(ActiveLogWriter::new(&config)?);
         writer.write_all(b"old\n")?;
         let mut records = 1;

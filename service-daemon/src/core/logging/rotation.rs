@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[cfg(target_os = "linux")]
-pub(super) mod linux;
+#[cfg(unix)]
+pub(super) mod unix;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ActiveState {
@@ -191,8 +191,8 @@ impl ActiveLogWriter {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
-        #[cfg(target_os = "linux")]
-        let saved = saved.map(|state| linux::recover(config, state)).transpose()?;
+        #[cfg(unix)]
+        let saved = saved.map(|state| unix::recover(config, state)).transpose()?;
         let (has_records, started) = match fs::metadata(&path) {
             Ok(metadata) if metadata.len() != 0 => (true, metadata.modified()?),
             Ok(_) => (false, now),
@@ -201,8 +201,9 @@ impl ActiveLogWriter {
         };
         let mut state = saved.map_or_else(|| ActiveState::new(config, started), Ok)?;
         state.validate()?;
+        #[cfg(not(unix))]
         if state.staged_inode.is_some() {
-            return Err(io::Error::other("pending Linux log rotation requires recovery on Linux"));
+            return Err(io::Error::other("pending Unix log rotation requires recovery on Unix"));
         }
         let state_dirty = state.pending.is_some() || !state_path(config).is_file();
         // Finish recovery of an existing writer's rotation journal if present.
@@ -275,7 +276,7 @@ impl ActiveLogWriter {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(super) fn should_rotate(&self, buffered_records: u64) -> io::Result<bool> {
         if buffered_records == 0 && !self.has_records {
             return Ok(false);

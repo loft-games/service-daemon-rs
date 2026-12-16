@@ -138,11 +138,14 @@ soft target is 100 MiB of uncompressed JSON lines per volume. A volume ends
 at the first record boundary at or beyond the target, so an individual record
 stays whole and `latest.log` can grow beyond the target.
 
-On Linux, the rotation thread opens the next raw file when rotation is due.
+On Unix, the rotation thread opens the next raw file when rotation is due.
 The writer switches at a record boundary. The rotation thread flushes and
 closes the old file, then publishes the new file at `latest.log` and makes
-the old one available to the archive thread. Readers opening `latest.log`
-during this handoff still see the prior file until publication.
+the old one available to the archive thread. Linux and macOS can exchange the
+two paths atomically on filesystems that support it. The portable fallback
+uses two renames, so readers opening `latest.log` may briefly find it absent.
+The writer can keep using the new file in either case. On Windows, the file
+writer completes the rotation itself.
 
 ### Compression and archives
 
@@ -258,7 +261,7 @@ final summary at shutdown.
 
 Queue admission keeps an event in process memory. A successful flush of the
 write buffer places its JSON line in the OS file cache. Graceful shutdown
-closes admission, drains the pipeline, waits for a Linux rotation already
+closes admission, drains the pipeline, waits for a background rotation already
 in progress and syncs the active file.
 `shutdown_synced` reports completion within the daemon's shutdown budget.
 The archive thread syncs completed archive outputs before deleting a source.

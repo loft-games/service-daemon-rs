@@ -4,9 +4,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 
-use rustix::fs::{CWD, RenameFlags, renameat_with};
-use rustix::io::Errno;
-
 use super::*;
 use crate::core::logging::file::FileLogQueue;
 
@@ -22,14 +19,14 @@ enum Command {
 
 /// Prepares and retires one file at a time. The appender can continue writing
 /// its current file while preparation or retirement is waiting on the disk.
-pub(in crate::core::logging) struct LinuxRotation {
+pub(in crate::core::logging) struct UnixRotation {
     commands: Sender<Command>,
     prepared: Receiver<LogBuffer>,
     preparing: bool,
     worker: JoinHandle<io::Result<()>>,
 }
 
-impl LinuxRotation {
+impl UnixRotation {
     pub fn start(
         config: FileLogConfig,
         queue: Arc<FileLogQueue>,
@@ -153,7 +150,7 @@ fn run(
                 queue.retry_io(|| writer.flush())?;
                 queue.confirm_written(records);
                 drop(writer);
-                queue.retry_io(|| publish(&config, &journal, &paths))?;
+                queue.retry_io(|| publish(&config, &journal, &paths, exchange_paths))?;
                 notify();
                 #[cfg(test)]
                 super::super::stress::retirement(start.elapsed());
@@ -205,7 +202,32 @@ fn inode(path: &Path) -> io::Result<Option<u64>> {
     }
 }
 
-fn publish(config: &FileLogConfig, journal: &ActiveState, paths: &HandoffPaths) -> io::Result<()> {
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn exchange_paths(active: &Path, staged: &Path) -> io::Result<bool> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+
+    match renameat_with(CWD, active, CWD, staged, RenameFlags::EXCHANGE) {
+        Ok(()) => Ok(true),
+        Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => Ok(false),
+        // Darwin distinguishes ENOTSUP from EOPNOTSUPP.
+        #[cfg(target_vendor = "apple")]
+        Err(Errno::NOTSUP) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn exchange_paths(_: &Path, _: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
+fn publish(
+    config: &FileLogConfig,
+    journal: &ActiveState,
+    paths: &HandoffPaths,
+    exchange: impl FnOnce(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<()> {
     let staged_inode = journal
         .staged_inode
         .ok_or_else(|| io::Error::other("missing staged log inode"))?;
@@ -224,15 +246,11 @@ fn publish(config: &FileLogConfig, journal: &ActiveState, paths: &HandoffPaths) 
                 return Err(io::Error::other("active and retired logs both exist before publication"));
             }
             fs::rename(&paths.staged, &paths.active)?;
+        } else if exchange(&paths.active, &paths.staged)? {
+            fs::rename(&paths.staged, &paths.closed)?;
         } else {
-            match renameat_with(CWD, &paths.active, CWD, &paths.staged, RenameFlags::EXCHANGE) {
-                Ok(()) => fs::rename(&paths.staged, &paths.closed)?,
-                Err(Errno::INVAL | Errno::OPNOTSUPP | Errno::NOSYS) => {
-                    fs::rename(&paths.active, &paths.closed)?;
-                    fs::rename(&paths.staged, &paths.active)?;
-                }
-                Err(error) => return Err(error.into()),
-            }
+            fs::rename(&paths.active, &paths.closed)?;
+            fs::rename(&paths.staged, &paths.active)?;
         }
     } else {
         return Err(io::Error::other("staged log inode is missing"));
@@ -246,7 +264,7 @@ fn publish(config: &FileLogConfig, journal: &ActiveState, paths: &HandoffPaths) 
 pub(super) fn recover(config: &FileLogConfig, mut state: ActiveState) -> io::Result<ActiveState> {
     state.validate()?;
     if state.staged_inode.is_some() {
-        publish(config, &state, &HandoffPaths::new(config, &state)?)?;
+        publish(config, &state, &HandoffPaths::new(config, &state)?, exchange_paths)?;
         state = *state.next.take().ok_or_else(|| io::Error::other("missing new active log state"))?;
     }
     Ok(state)
@@ -266,7 +284,22 @@ mod tests {
 
     #[test]
     fn recovers_both_files_at_each_publication_step() -> anyhow::Result<()> {
-        for step in 0..4 {
+        #[derive(Clone, Copy, Debug)]
+        enum Publication {
+            Pending,
+            WithoutExchange,
+            Exchanged,
+            BetweenRenames,
+            Published,
+        }
+
+        for step in [
+            Publication::Pending,
+            Publication::WithoutExchange,
+            Publication::Exchanged,
+            Publication::BetweenRenames,
+            Publication::Published,
+        ] {
             let folder = TestDirectory(std::env::temp_dir().join(uuid::Uuid::now_v7().to_string()));
             fs::create_dir(&folder.0)?;
             let config = FileLogConfig::new(folder.0.to_string_lossy(), "latest.log");
@@ -281,17 +314,28 @@ mod tests {
             journal.staged_inode = inode(&paths.staged)?;
             replace_json(&state_path(&config), &journal, false)?;
 
-            if step == 1 || step == 2 {
-                renameat_with(CWD, &paths.active, CWD, &paths.staged, RenameFlags::EXCHANGE)?;
-            }
-            if step == 2 {
-                fs::rename(&paths.staged, &paths.closed)?;
-            }
-            if step == 3 {
-                fs::rename(&paths.active, &paths.closed)?;
+            match step {
+                Publication::Pending => {}
+                Publication::WithoutExchange => {
+                    publish(&config, &journal, &paths, |_, _| Ok(false))?;
+                    assert!(super::super::pending_fragment(&config)?.is_none());
+                }
+                Publication::Exchanged => {
+                    // Construct the post-exchange state even on filesystems
+                    // that cannot perform an atomic exchange.
+                    let previous = folder.0.join("previous");
+                    fs::rename(&paths.active, &previous)?;
+                    fs::rename(&paths.staged, &paths.active)?;
+                    fs::rename(previous, &paths.staged)?;
+                }
+                Publication::BetweenRenames => fs::rename(&paths.active, &paths.closed)?,
+                Publication::Published => {
+                    fs::rename(&paths.active, &paths.closed)?;
+                    fs::rename(&paths.staged, &paths.active)?;
+                }
             }
             let active = recover(&config, journal.clone())?;
-            assert_eq!(active.id, next.id);
+            assert_eq!(active.id, next.id, "{step:?}");
             assert_eq!(recover(&config, journal)?.id, next.id);
             assert_eq!(fs::read(&paths.active)?, b"new\n");
             assert_eq!(fs::read(&paths.closed)?, b"old\n");
