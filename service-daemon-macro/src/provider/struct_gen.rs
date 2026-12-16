@@ -817,7 +817,12 @@ fn generate_required_secret_constructor(
             generate_required_env_constructor(struct_name, env, inner_type, managed_errors, true)
         }
         None => quote! {
-            Err(#fatal_ident(format!("Required secret '{}' is missing for provider '{}'", #name, #provider)))
+            let message = if cfg!(windows) {
+                format!("Secret provider '{}' requires an `env` source on Windows", #provider)
+            } else {
+                format!("Required secret '{}' is missing for provider '{}'", #name, #provider)
+            };
+            Err(#fatal_ident(message))
         },
     };
     let parse_value = generate_env_value_parse(inner_type);

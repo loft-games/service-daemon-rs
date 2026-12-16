@@ -398,9 +398,11 @@ async fn secret_provider_child() {
                 let error = RequiredPort::resolve().await.err().unwrap();
                 assert!(error.to_string().contains("not set"));
                 let error = RequiredText::resolve().await.err().unwrap();
-                assert!(error.to_string().contains("is missing"));
+                let missing = if cfg!(windows) { "requires an `env` source on Windows" } else { "is missing" };
+                assert!(error.to_string().contains(missing));
                 let error = SecretTcp::try_new().err().unwrap();
-                assert!(matches!(error, ProviderError::Fatal(message) if message.contains("is missing")));
+                let missing = if cfg!(windows) { "require a set `env` source on Windows" } else { "is missing" };
+                assert!(matches!(error, ProviderError::Fatal(message) if message.contains(missing)));
             }
             "invalid-name" => {
                 let error = InvalidSecretName::resolve().await.unwrap_err();

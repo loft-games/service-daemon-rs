@@ -44,9 +44,10 @@ use service_daemon::provider;
 pub struct SecretPort(u16);
 ```
 
-The provider reads `/run/secrets/app_port` as UTF-8 and checks the optional
-`PORT` fallback only when that file is missing. Initialization requires valid
-configuration. The provider redacts formatting for either source. Use
+On Unix the provider reads `/run/secrets/app_port` as UTF-8 and checks the
+optional `PORT` fallback only when that file is missing. On Windows it reads
+`PORT` directly and requires a configured `env` source. Initialization requires
+valid configuration. The provider redacts formatting for either source. Use
 `expose_secret()` to borrow the value.
 
 ### Template providers

@@ -10,9 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Secret providers**: `#[provider(Secret("NAME"), env = "FALLBACK")]` loads a
-  sensitive value from `/run/secrets/NAME` and consults the environment only when
-  the file is missing. Endpoint templates accept nested `Secret("NAME")` for
-  sensitive addresses, paths, and names. Formatting is redacted for both sources.
+  sensitive value from `/run/secrets/NAME` on Unix and consults the environment
+  only when the file is missing. Native Windows requires the `env` source.
+  Endpoint templates accept nested `Secret("NAME")` for sensitive addresses,
+  paths, and names. Formatting is redacted for both sources.
 
 ### Changed
 

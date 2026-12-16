@@ -32,6 +32,11 @@ pub fn read_provider_secret(name: &str) -> std::io::Result<Option<String>> {
         ));
     }
 
+    // Windows would resolve this drive-less path against the current drive.
+    if cfg!(windows) {
+        return Ok(None);
+    }
+
     let path = std::path::Path::new("/run/secrets").join(name);
     match std::fs::read_to_string(path) {
         Ok(value) => Ok(Some(value)),

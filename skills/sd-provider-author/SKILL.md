@@ -22,7 +22,7 @@ This SKILL.md is the entry point. Load the companion files for depth:
 | :--- | :--- | :--- |
 | A constant/default value | value | `#[provider(8080)] struct Port(pub i32);` |
 | A value from env (with/without default) | env | `#[provider(8080, env = "PORT")] struct Port(pub i32);` |
-| A sensitive value from `/run/secrets` | Secret template | `#[provider(Secret("app_port"), env = "PORT")] struct SecretPort(u16);` |
+| A sensitive value from `/run/secrets` on Unix or `env` on Windows | Secret template | `#[provider(Secret("app_port"), env = "PORT")] struct SecretPort(u16);` |
 | A queue / signal / socket source | template | `#[provider(Queue(Job))] struct Jobs;` |
 | A struct composed from other providers | struct | `#[provider] struct Cfg { db: Arc<DbUrl> }` |
 | Async/fallible construction (clients, pools) | async fn | `#[provider] async fn pool() -> Result<Pool, ProviderError>` |

@@ -47,17 +47,17 @@ use service_daemon::provider;
 pub struct SecretValue(u64);
 ```
 
-This reads `/run/secrets/app_port` as UTF-8 and tries `PORT` only if the file
-is missing. The environment fallback is optional. Initialization fails if both
-sources are missing or the selected value is empty or invalid. A file read
-error also fails initialization. Both names
+On Unix, this reads `/run/secrets/app_port` as UTF-8 and tries the optional
+`PORT` fallback only if the file is missing. Native Windows uses the `env`
+source directly, so `PORT` must be configured there. A missing required value,
+an empty or invalid value, or a file read error fails initialization. Both names
 accept string literals or paths to `const` or `static` values of type
 `&'static str`. The value uses the same type conversion as environment
 configuration. The provider stores a `Secret<T>`, redacts `Display` and
 `Debug` for either source, and exposes the value through `expose_secret()`.
 
-Nest `Secret("name")` inside an endpoint template to read its address, path, or
-name using the same precedence.
+Nest `Secret("name")` inside an endpoint template to configure its address, path,
+or name using the same platform rules.
 
 ```rust
 use service_daemon::provider;

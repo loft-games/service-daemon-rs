@@ -102,13 +102,16 @@ pub fn service(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// ```rust,ignore
 /// use service_daemon::provider;
 ///
-/// // Read /run/secrets/db_password, or use DATABASE_PASSWORD if the file is missing.
+/// // On Unix, read /run/secrets/db_password before trying DATABASE_PASSWORD.
+/// // On Windows, read DATABASE_PASSWORD directly.
 /// #[provider(Secret("db_password"), env = "DATABASE_PASSWORD")]
 /// pub struct DatabasePassword(String);
 /// ```
 ///
 /// `Secret` accepts a file name as a string literal or a path to a
-/// `const` or `static` string. The file is read as UTF-8 during initialization.
+/// `const` or `static` string. On Unix the file is read as UTF-8 during
+/// initialization, with `env` as an optional fallback if it is missing. On
+/// Windows a configured `env` source is required.
 /// The resulting provider redacts formatting for either source. Use
 /// `expose_secret()` to borrow the value explicitly. For endpoints, pass
 /// `Secret("name")` inside the template, as in `Listen(Secret("bind_addr"))`.

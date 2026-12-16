@@ -32,12 +32,17 @@ fn endpoint_expr<T>(
         EndpointArg::Secret(file) => {
             let read = generate_secret_read(file);
             let name = file.to_static_str_expr();
-            let missing = quote! {
-                service_daemon::ProviderError::Fatal(format!(
-                    "Required secret '{}' for the endpoint is missing and no environment fallback is set",
-                    #name
-                ))
-            };
+            let missing = quote! {{
+                let message = if cfg!(windows) {
+                    "Sensitive endpoints require a set `env` source on Windows".to_owned()
+                } else {
+                    format!(
+                        "Required secret '{}' for the endpoint is missing and no environment fallback is set",
+                        #name
+                    )
+                };
+                service_daemon::ProviderError::Fatal(message)
+            }};
             let fallback = match env {
                 Some(value) => quote! { #value.ok_or_else(|| #missing)? },
                 None => quote! { return Err(#missing) },

@@ -69,8 +69,10 @@ Shared attributes are parsed once and rejected at compile time if duplicated:
 
 The `Secret("NAME")` head expands a single-field tuple struct into a provider
 holding `Secret<T>`. The same syntax inside an endpoint template selects
-redacting storage for the address, path, or name. Both read
-`/run/secrets/NAME` as UTF-8 and consult `env` only when the file is missing.
+redacting storage for the address, path, or name. Both use the same file reader.
+On Unix it reads `/run/secrets/NAME` as UTF-8 and allows `env` only when the file
+is missing. On Windows it validates the file name and returns no file value, so
+the generated code requires `env`.
 
 `Listen` uses a dedicated `ListenArg` parser for integer ports and string
 literals. Numeric literals are checked against `u16` at compile time. Generated
