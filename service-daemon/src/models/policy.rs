@@ -4,7 +4,7 @@
 //!
 //! - [`RestartPolicy`]: Stateless backoff configuration (initial delay, max
 //!   delay, jitter, wave timeouts). Shared across service supervisors and
-//!   trigger retry interceptors.
+//!   trigger runners.
 //! - [`ScalingPolicy`]: Stateless elastic-scaling configuration (concurrency
 //!   limits, pressure threshold, cooldown). Only relevant for streaming
 //!   trigger templates (e.g. `Queue`). Declared via
@@ -391,7 +391,7 @@ impl RestartPolicyBuilder {
     ///
     /// # Arguments
     /// * `count` - Maximum retry attempts per trigger message. After this
-    ///   many consecutive failures, the retry interceptor will propagate
+    ///   many consecutive failures, the trigger runner will propagate
     ///   the error.
     pub fn trigger_max_retries(mut self, count: u32) -> Self {
         self.policy.trigger_max_retries = Some(count);

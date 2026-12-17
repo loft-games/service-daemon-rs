@@ -205,7 +205,7 @@ pub struct TriggerPressureSnapshot {
     pub current_limit: usize,
     /// Currently available dispatch permits.
     pub available_permits: usize,
-    /// Dispatch and retry counters recorded by the runner/interceptors.
+    /// Dispatch and retry counters recorded by the trigger runner.
     pub dispatched_total: u64,
     pub completed_total: u64,
     pub failed_total: u64,

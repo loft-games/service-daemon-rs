@@ -1,28 +1,7 @@
-//! Trigger interceptor infrastructure.
+//! Trigger event loop and dispatch lifecycle.
 //!
-//! This module provides [`TriggerInterceptor`], a composable middleware trait
-//! that gives each interceptor full control over the dispatch lifecycle. Combined
-//! with [`TriggerRunner`], it encapsulates the event loop, signal handling,
-//! interceptor pipeline, tracing, and retry logic.
-//!
-//! # Architecture (Onion Model)
-//!
-//! ```text
-//!   handle_step --> TriggerRunner.run_with_host()
-//!                       |
-//!                       v
-//!                   dispatch(payload)
-//!                       +-- TracingInterceptor.intercept(ctx, next)
-//!                             +-- RetryInterceptor.intercept(ctx, next)
-//!                                   +-- handler(TriggerContext)
-//! ```
-//!
-//! Each interceptor receives a [`DispatchContext`] by value and a `next`
-//! callback. The interceptor decides **if, when, and how many times** to
-//! call `next`, enabling framework-owned patterns like retry and tracing spans.
-//!
-//! The `TriggerRunner` owns the `select!` + shutdown logic, so trigger hosts
-//! only need to implement `handle_step`.
+//! [`TriggerRunner`] owns tracing, retries, and cancellation. Each attempt
+//! enters middleware in order and finishes the entered prefix in reverse.
 
 mod dispatch;
 mod drain;
@@ -30,9 +9,10 @@ mod event_loop;
 mod failure;
 mod interceptors;
 mod message_id;
+#[cfg(test)]
+mod middleware_tests;
 mod scaling;
 
-use dispatch::TriggerInterceptor;
 pub(crate) use failure::{TriggerDispatchFailure, TriggerDispatchFailureKind};
 
 use std::sync::Arc;
@@ -47,7 +27,7 @@ use crate::models::policy::{RestartPolicy, ScalingPolicy};
 use crate::models::service::ServiceInstanceId;
 use crate::models::trigger::TriggerHandler;
 
-use self::interceptors::{RetryInterceptor, TracingInterceptor};
+use self::interceptors::MiddlewareFactory;
 
 pub struct TriggerRunner<P: Send + Sync + 'static> {
     /// Human-readable name of this trigger service.
@@ -58,9 +38,8 @@ pub struct TriggerRunner<P: Send + Sync + 'static> {
     instance_counter: AtomicU64,
     /// The user's event handler.
     handler: TriggerHandler<P>,
-    /// Registered interceptor chain (executed in registration order, onion model).
-    /// Stored as `Arc` to allow cheap cloning into `tokio::spawn` tasks.
-    interceptors: Vec<Arc<dyn TriggerInterceptor<P>>>,
+    /// Only factories are shared. Mutable instances belong to one dispatch.
+    middleware: Arc<[Arc<dyn MiddlewareFactory<P>>]>,
     /// Optional elastic-scaling policy. `None` means serial dispatch
     /// (single permit, no scale monitor).
     scaling: Option<ScalingPolicy>,
@@ -82,19 +61,12 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
     /// Create a new runner with the given name, handler, restart policy,
     /// and optional scaling policy.
     ///
-    /// The built-in `TracingInterceptor` and `RetryInterceptor` are
-    /// automatically registered, providing per-dispatch tracing and
-    /// exponential-backoff retry.
+    /// Each dispatch runs in a single tracing span across all retry attempts.
     ///
     /// When `scaling` is `Some`, the semaphore is initialized with
     /// `scaling.initial_concurrency()` permits and a background scale
     /// monitor is spawned. When `None`, the semaphore holds exactly
     /// 1 permit (serial dispatch, no elastic scaling).
-    ///
-    /// The default interceptor order is:
-    /// 1. `TracingInterceptor` - wraps everything in a tracing span
-    /// 2. `RetryInterceptor` - retries the inner chain on failure
-    /// 3. Terminal handler node (implicit)
     pub fn new(
         name: &'static str,
         service_instance_id: ServiceInstanceId,
@@ -129,7 +101,7 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
             service_instance_id,
             instance_counter: AtomicU64::new(0),
             handler,
-            interceptors: vec![Arc::new(TracingInterceptor), Arc::new(RetryInterceptor)],
+            middleware: Arc::default(),
             scaling,
             semaphore,
             current_limit,
@@ -287,7 +259,13 @@ mod tests {
                 Ok(())
             })
         });
-        let runner = TriggerRunner::new("unknown_source", consumer, handler, RestartPolicy::default(), None);
+        let runner = TriggerRunner::new(
+            "unknown_source",
+            consumer,
+            handler,
+            RestartPolicy::default(),
+            None,
+        );
         let mut in_flight = dispatch::InFlightDispatches::new();
         runner.dispatch((), None, &mut in_flight).await.unwrap();
         in_flight.next().await.unwrap().unwrap();

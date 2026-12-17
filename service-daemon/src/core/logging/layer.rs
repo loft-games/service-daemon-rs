@@ -89,7 +89,7 @@ impl tracing::field::Visit for FieldCollector {
 /// `DaemonLayer` requires `LookupSpan` on the subscriber so it can walk the
 /// current Span chain and extract `service_instance_id`, `message_id`, and `trigger_instance_id`
 /// fields that were injected by `ServiceSupervisor::on_running` and
-/// `TracingInterceptor`. Events outside any Span will have `None` for these IDs.
+/// `TriggerRunner`. Events outside any Span will have `None` for these IDs.
 pub struct DaemonLayer;
 
 impl<S> Layer<S> for DaemonLayer
@@ -224,7 +224,7 @@ impl EventIdentity {
 ///
 /// These fields are injected by:
 /// - `ServiceSupervisor::on_running` - creates `info_span!("service", service_instance_id = ...)`
-/// - `TracingInterceptor` - creates `info_span!("trigger", service_instance_id = ..., message_id = ...)`
+/// - `TriggerRunner` - creates `info_span!("trigger", service_instance_id = ..., message_id = ...)`
 ///
 /// The walk proceeds from innermost (current) to outermost Span, returning
 /// the first value found for each field.
@@ -320,9 +320,9 @@ struct SpanFields {
 /// Visitor that extracts known ID fields from Span attributes during creation.
 ///
 /// Recognizes:
-/// - `service_instance_id` - from `ServiceSupervisor::on_running` and `TracingInterceptor`
-/// - `message_id` - from `TracingInterceptor` (trigger dispatch)
-/// - `source_service_instance_id` / `instance_seq` - trigger context fields from `TracingInterceptor`
+/// - `service_instance_id` - from `ServiceSupervisor::on_running` and `TriggerRunner`
+/// - `message_id` - from `TriggerRunner` (trigger dispatch)
+/// - `source_service_instance_id` / `instance_seq` - trigger context fields from `TriggerRunner`
 ///
 /// All other fields are ignored. String values are captured via `Display`
 /// formatting; numeric values are captured via `record_u64`.

@@ -1,69 +1,195 @@
-use anyhow::Error;
+use anyhow::{Error, Result};
 use futures::future::BoxFuture;
 use jiff::Timestamp;
+use std::sync::Arc;
 use tracing::{Instrument, info, warn};
 
 use crate::core::context;
 use crate::core::runtime_facts::TriggerRuntimeFactsHandle;
-use crate::models::policy::BackoffController;
-use crate::models::trigger::{TriggerContext, TriggerMessage};
+use crate::models::policy::{BackoffController, RestartPolicy};
+use crate::models::trigger::{TriggerContext, TriggerHandler, TriggerMessage};
 
-use super::dispatch::{DispatchContext, Next, TriggerInterceptor};
+use super::dispatch::DispatchContext;
 use super::failure::{TriggerDispatchFailure, TriggerDispatchFailureKind};
 
-// ---------------------------------------------------------------------------
-// Built-in: TracingInterceptor
-// ---------------------------------------------------------------------------
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Only test factories emit Skip and Fail until middleware registration opens"
+    )
+)]
+pub(super) enum Decision {
+    Continue,
+    Skip,
+    Fail(Error),
+}
 
-/// Built-in interceptor that wraps each dispatch cycle in a tracing span.
-///
-/// This is automatically registered as the **outermost** interceptor in every
-/// `TriggerRunner`. It creates an `info_span!("trigger", ...)` that covers
-/// the entire dispatch lifecycle, including retries.
-///
-/// # Span Fields
-///
-/// - `name`: The trigger service name.
-/// - `source_service_instance_id`: Originating `ServiceInstanceId` value.
-/// - `instance_seq`: Monotonic sequence number within the service.
-/// - `message_id`: The globally unique event identifier.
-///
-/// # Log Output
-///
-/// ```text
-/// INFO trigger{name="my_trigger" service_instance_id=svcinst#... message_id="msg-0"}: Trigger fired
-/// ```
-pub(super) struct TracingInterceptor;
+#[derive(Debug)]
+pub(super) enum Outcome {
+    Success,
+    Skipped,
+    Failed(Error),
+}
 
-impl<P: Send + Sync + 'static> TriggerInterceptor<P> for TracingInterceptor {
-    fn intercept<'a>(
-        &'a self,
-        ctx: DispatchContext<P>,
-        next: Next<'a, P>,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let mid_val = ctx.message_id.as_u128();
-            let span = tracing::info_span!(
-                "trigger",
-                name = %ctx.trigger_name,
-                service_instance_id = %ctx.service_instance_id,
-                source_service_instance_id = %ctx.source_service_instance_id,
-                instance_seq = ctx.instance_seq,
-                message_id = %ctx.message_id,
-                mid_hi = (mid_val >> 64) as u64,
-                mid_lo = mid_val as u64,
-            );
+/// One instance per event. Implement either callback with an ordinary `async fn`.
+pub(super) trait TriggerMiddleware<P: Send + Sync>: Send + 'static {
+    fn before(&mut self, _ctx: &DispatchContext<P>) -> impl Future<Output = Decision> + Send {
+        std::future::ready(Decision::Continue)
+    }
 
-            info!(parent: &span, "Trigger fired");
-
-            next(ctx).instrument(span).await
-        })
+    fn after(
+        &mut self,
+        _ctx: &DispatchContext<P>,
+        _outcome: &Outcome,
+    ) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
     }
 }
 
-// ---------------------------------------------------------------------------
-// Retry helper -- shared failure recording logic
-// ---------------------------------------------------------------------------
+/// Erase only at the heterogeneous collection boundary.
+pub(super) trait ErasedMiddleware<P>: Send {
+    fn enter<'a>(&'a mut self, ctx: &'a DispatchContext<P>) -> BoxFuture<'a, Decision>;
+    fn finish<'a>(
+        &'a mut self,
+        ctx: &'a DispatchContext<P>,
+        outcome: &'a Outcome,
+    ) -> BoxFuture<'a, ()>;
+}
+
+impl<P: Send + Sync, M: TriggerMiddleware<P>> ErasedMiddleware<P> for M {
+    fn enter<'a>(&'a mut self, ctx: &'a DispatchContext<P>) -> BoxFuture<'a, Decision> {
+        Box::pin(self.before(ctx))
+    }
+
+    fn finish<'a>(
+        &'a mut self,
+        ctx: &'a DispatchContext<P>,
+        outcome: &'a Outcome,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(self.after(ctx, outcome))
+    }
+}
+
+pub(super) trait MiddlewareFactory<P>: Send + Sync {
+    fn create(&self) -> Box<dyn ErasedMiddleware<P>>;
+}
+
+impl<P, F, M> MiddlewareFactory<P> for F
+where
+    P: Send + Sync,
+    F: Fn() -> M + Send + Sync,
+    M: TriggerMiddleware<P>,
+{
+    fn create(&self) -> Box<dyn ErasedMiddleware<P>> {
+        Box::new(self())
+    }
+}
+
+pub(super) async fn run_dispatch<P: Send + Sync + 'static>(
+    mut ctx: DispatchContext<P>,
+    factories: &[Arc<dyn MiddlewareFactory<P>>],
+    handler: TriggerHandler<P>,
+    policy: RestartPolicy,
+    runtime_facts: Option<&TriggerRuntimeFactsHandle>,
+) -> Result<()> {
+    let mid = ctx.message_id.as_u128();
+    let span = tracing::info_span!(
+        "trigger",
+        name = %ctx.trigger_name,
+        service_instance_id = %ctx.service_instance_id,
+        source_service_instance_id = %ctx.source_service_instance_id,
+        instance_seq = ctx.instance_seq,
+        message_id = %ctx.message_id,
+        mid_hi = (mid >> 64) as u64,
+        mid_lo = mid as u64,
+    );
+    info!(parent: &span, "Trigger fired");
+
+    async move {
+        let mut middleware: Vec<_> = factories.iter().map(|factory| factory.create()).collect();
+        let mut backoff = BackoffController::new(policy);
+        loop {
+            let error = match run_attempt(&ctx, &mut middleware, &handler).await? {
+                Outcome::Success | Outcome::Skipped => return Ok(()),
+                Outcome::Failed(error) => error,
+            };
+            if !record_retry_failure(&mut backoff, error, runtime_facts).await {
+                return Ok(());
+            }
+
+            // Preserve the existing failure budget and interruptible final wait.
+            if let Some(max) = policy.trigger_max_retries
+                && backoff.attempt_count() >= max
+            {
+                warn!(
+                    trigger = %ctx.trigger_name,
+                    attempts = backoff.attempt_count(),
+                    trigger_max_retries = max,
+                    "Trigger handler exceeded max retry limit, giving up"
+                );
+                return Err(TriggerDispatchFailure::new(
+                    TriggerDispatchFailureKind::HandlerRetryExhausted,
+                    ctx.trigger_name,
+                    ctx.service_instance_id,
+                    Some(ctx.instance_seq),
+                    Some(ctx.message_id),
+                    format!("exceeded max retry limit ({max} attempts)"),
+                )
+                .into());
+            }
+            ctx.attempt = backoff.attempt_count().saturating_add(1);
+        }
+    }
+    .instrument(span)
+    .await
+}
+
+/// Only handler errors participate in retry. A middleware rejection ends the event.
+async fn run_attempt<P: Send + Sync + 'static>(
+    ctx: &DispatchContext<P>,
+    middleware: &mut [Box<dyn ErasedMiddleware<P>>],
+    handler: &TriggerHandler<P>,
+) -> Result<Outcome> {
+    let mut entered = 0;
+    let mut decision = Decision::Continue;
+    for layer in middleware.iter_mut() {
+        decision = layer.enter(ctx).await;
+        if !matches!(decision, Decision::Continue) {
+            break;
+        }
+        entered += 1;
+    }
+    let outcome = match decision {
+        Decision::Skip => Outcome::Skipped,
+        Decision::Fail(error) => Outcome::Failed(error),
+        Decision::Continue => {
+            let trigger_ctx = TriggerContext::new(
+                ctx.service_instance_id,
+                ctx.generation,
+                ctx.instance_seq,
+                TriggerMessage {
+                    message_id: ctx.message_id,
+                    source_service_instance_id: ctx.source_service_instance_id,
+                    timestamp: Timestamp::now(),
+                    payload: ctx.payload.clone(),
+                },
+            );
+            match handler(trigger_ctx).await {
+                Ok(()) => Outcome::Success,
+                Err(error) => Outcome::Failed(error),
+            }
+        }
+    };
+    for layer in middleware[..entered].iter_mut().rev() {
+        layer.finish(ctx, &outcome).await;
+    }
+    match outcome {
+        Outcome::Failed(error) if entered < middleware.len() => Err(error),
+        outcome => Ok(outcome),
+    }
+}
 
 /// Log the failure, record it in the backoff controller, and wait for the
 /// computed delay. Returns `false` when reload or shutdown interrupts the wait.
@@ -77,7 +203,7 @@ async fn record_retry_failure(
         runtime_facts.record_retry(error_message.clone());
     }
     warn!(
-        attempt = backoff.attempt_count() + 1,
+        attempt = backoff.attempt_count().saturating_add(1),
         error = %error,
         "Trigger handler failed, scheduling retry"
     );
@@ -92,126 +218,4 @@ async fn record_retry_failure(
         return false;
     }
     true
-}
-
-// ---------------------------------------------------------------------------
-// Built-in: RetryInterceptor
-// ---------------------------------------------------------------------------
-
-/// Built-in interceptor that retries the inner chain on failure with
-/// exponential backoff.
-///
-/// Registered as the second interceptor (inside `TracingInterceptor`), so
-/// that retry attempts are grouped within the same tracing span.
-///
-/// # Retry Behavior
-///
-/// - Uses [`BackoffController`] with the dispatch-captured retry policy.
-/// - On handler failure, logs a warning and waits before retrying.
-/// - Respects shutdown signals during the backoff wait period.
-/// - On success, returns `Ok(())` immediately (no further retries).
-///
-/// # Payload Sharing
-///
-/// The payload is wrapped in `Arc<P>` at the `DispatchContext` level, so
-/// each retry only clones the `Arc` pointer (not the business data). The
-/// `DispatchContext` itself is reconstructed for each retry attempt from
-/// the shared fields.
-pub(super) struct RetryInterceptor;
-
-impl<P: Send + Sync + 'static> TriggerInterceptor<P> for RetryInterceptor {
-    fn intercept<'a>(
-        &'a self,
-        ctx: DispatchContext<P>,
-        next: Next<'a, P>,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let retry_policy = ctx.retry_policy;
-            let mut backoff = BackoffController::new(retry_policy);
-            let trigger_max_retries = retry_policy.trigger_max_retries;
-
-            // Preserve shared fields for reconstruction across retries
-            let service_instance_id = ctx.service_instance_id;
-            let source_service_instance_id = ctx.source_service_instance_id;
-            let instance_seq = ctx.instance_seq;
-            let generation = ctx.generation;
-            let message_id = ctx.message_id;
-            let trigger_name = ctx.trigger_name;
-            let payload = ctx.payload;
-            let handler = ctx.handler;
-            let runtime_facts = ctx.runtime_facts;
-
-            // First attempt: use the original `next` closure (enters the
-            // interceptor chain below us)
-            let first_ctx = DispatchContext {
-                service_instance_id,
-                source_service_instance_id,
-                instance_seq,
-                generation,
-                message_id,
-                trigger_name,
-                payload: payload.clone(),
-                handler: handler.clone(),
-                runtime_facts: runtime_facts.clone(),
-                retry_policy,
-            };
-
-            if let Err(e) = next(first_ctx).await {
-                if !record_retry_failure(&mut backoff, e, runtime_facts.as_ref()).await {
-                    return Ok(());
-                }
-            } else {
-                return Ok(());
-            }
-
-            // Subsequent retries: call the handler directly (no need to
-            // re-enter interceptors below us, since retry IS the re-entry)
-            loop {
-                // Safety valve: stop retrying if the trigger_max_retries limit
-                // is reached. When trigger_max_retries is None (the designed
-                // default), this check is skipped and retries continue
-                // indefinitely. This limit does NOT apply to services, which
-                // always retry forever.
-                if let Some(max) = trigger_max_retries
-                    && backoff.attempt_count() >= max
-                {
-                    warn!(
-                        trigger = %trigger_name,
-                        attempts = backoff.attempt_count(),
-                        trigger_max_retries = max,
-                        "Trigger handler exceeded max retry limit, giving up"
-                    );
-                    return Err(TriggerDispatchFailure::new(
-                        TriggerDispatchFailureKind::HandlerRetryExhausted,
-                        trigger_name,
-                        service_instance_id,
-                        Some(instance_seq),
-                        Some(message_id),
-                        format!("exceeded max retry limit ({max} attempts)"),
-                    )
-                    .into());
-                }
-
-                let retry_ctx = TriggerContext::new(
-                    service_instance_id,
-                    generation,
-                    instance_seq,
-                    TriggerMessage {
-                        message_id,
-                        source_service_instance_id,
-                        timestamp: Timestamp::now(),
-                        payload: payload.clone(),
-                    },
-                );
-
-                if let Err(e) = (handler.clone())(retry_ctx).await {
-                    if !record_retry_failure(&mut backoff, e, runtime_facts.as_ref()).await {
-                        return Ok(());
-                    }
-                } else {
-                    return Ok(());
-                }
-            }
-        })
-    }
 }

@@ -1,7 +1,6 @@
 use anyhow::Result;
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
-use jiff::Timestamp;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -11,13 +10,12 @@ use tracing::warn;
 use crate::core::context;
 use crate::core::provider_init::{ProviderRuntimePhase, with_provider_runtime_phase};
 use crate::core::runtime_facts::TriggerRuntimeFactsHandle;
-use crate::models::policy::RestartPolicy;
 use crate::models::service::ServiceInstanceId;
-use crate::models::trigger::{TriggerContext, TriggerHandler, TriggerMessage};
 use uuid::Uuid;
 
 use super::TriggerRunner;
 use super::failure::{TriggerDispatchFailure, TriggerDispatchFailureKind};
+use super::interceptors::run_dispatch;
 use super::message_id::generate_message_id;
 
 pub(super) type DispatchTaskOutcome = std::result::Result<(), TriggerDispatchFailure>;
@@ -43,23 +41,10 @@ impl<T> Drop for AbortOnDropJoinHandle<T> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DispatchContext -- the data envelope flowing through the interceptor chain
-// ---------------------------------------------------------------------------
-
-/// Context passed through the interceptor chain for each dispatch cycle.
-///
-/// Contains all the metadata needed to construct a [`TriggerContext`] for the
-/// final handler invocation. Interceptors receive this by value (owned) and
-/// pass it forward to `next`, which avoids mutable borrow conflicts across
-/// nested closures.
-///
-/// # Ownership Model
-///
-/// The context is moved through the chain: each interceptor receives ownership,
-/// may inspect or modify fields, then passes it to `next`. This eliminates
-/// lifetime entanglement between interceptor layers.
-pub struct DispatchContext<P> {
+/// Read-only event metadata shared by both callbacks of a single attempt.
+pub(super) struct DispatchContext<P> {
+    /// One-based attempt number within this dispatch.
+    pub attempt: u32,
     /// The `ServiceInstanceId` of the trigger service.
     pub service_instance_id: ServiceInstanceId,
     /// The emitting service instance ID, or the nil ID if the source is unknown.
@@ -74,88 +59,12 @@ pub struct DispatchContext<P> {
     pub trigger_name: &'static str,
     /// The business payload, wrapped in `Arc` for cheap cloning across retries.
     pub payload: Arc<P>,
-    /// The user's event handler (needed at the terminal node of the chain).
-    pub handler: TriggerHandler<P>,
-    /// Read-only runtime facts writer for this trigger dispatch.
-    pub runtime_facts: Option<TriggerRuntimeFactsHandle>,
-    /// Retry/backoff policy captured at this dispatch boundary.
-    pub retry_policy: RestartPolicy,
-}
-
-// ---------------------------------------------------------------------------
-// TriggerInterceptor -- the composable middleware trait
-// ---------------------------------------------------------------------------
-
-/// The remainder of the interceptor chain after the current interceptor.
-///
-/// An interceptor calls `next(ctx)` to invoke the rest of the chain. It may:
-/// - Call `next` exactly once (pass-through).
-/// - Call `next` zero times (short-circuit / reject).
-/// - Call `next` multiple times (retry).
-/// - Wrap the `next` call in a tracing span, timer, or other context.
-pub type Next<'a, P> =
-    Box<dyn FnOnce(DispatchContext<P>) -> BoxFuture<'a, anyhow::Result<()>> + Send + 'a>;
-
-/// A composable interceptor that wraps trigger event dispatch.
-///
-/// Unlike the previous `TriggerMiddleware` (which was a passive observer with
-/// `before_dispatch` / `after_dispatch` hooks), `TriggerInterceptor` follows
-/// the **onion model**: each interceptor fully wraps the next layer and has
-/// complete control over the dispatch lifecycle.
-///
-/// # Type Parameter `P`
-///
-/// The payload type is bound at the trait level, making the trait object-safe
-/// within a specific `TriggerRunner<P>` instance. This is the "semi-static
-/// dispatch" design: payload types are statically checked, while the
-/// interceptor chain is dynamically composable via `Vec<Arc<dyn ...>>`.
-///
-/// # Internal Generic Interceptor
-///
-/// Interceptors that don't care about the payload type can use a blanket impl:
-///
-/// ```rust,ignore
-/// struct MyInterceptor;
-///
-/// impl<P: Send + Sync + 'static> TriggerInterceptor<P> for MyInterceptor {
-///     fn intercept<'a>(
-///         &'a self,
-///         ctx: DispatchContext<P>,
-///         next: Next<'a, P>,
-///     ) -> BoxFuture<'a, anyhow::Result<()>> {
-///         Box::pin(async move {
-///             // ... pre-processing ...
-///             let result = next(ctx).await;
-///             // ... post-processing ...
-///             result
-///         })
-///     }
-/// }
-/// ```
-pub trait TriggerInterceptor<P: Send + Sync + 'static>: Send + Sync {
-    /// Execute this interceptor's logic, optionally calling `next` to continue
-    /// the chain.
-    ///
-    /// # Arguments
-    ///
-    /// * `ctx` - The dispatch context (owned). Pass it to `next` to continue.
-    /// * `next` - A boxed closure representing the rest of the interceptor chain.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success, or an error that will propagate back through the
-    /// chain (each outer interceptor can catch and handle errors).
-    fn intercept<'a>(
-        &'a self,
-        ctx: DispatchContext<P>,
-        next: Next<'a, P>,
-    ) -> BoxFuture<'a, anyhow::Result<()>>;
 }
 
 impl<P: Send + Sync + 'static> TriggerRunner<P> {
-    /// Dispatch a single event through the interceptor chain asynchronously.
+    /// Dispatch a single event asynchronously.
     ///
-    /// Acquires a semaphore permit, then spawns the interceptor chain as an
+    /// Acquires a semaphore permit, then spawns the dispatch as an
     /// independent tokio task. The event loop does NOT block on completion,
     /// allowing it to immediately process the next event from `handle_step`.
     ///
@@ -251,6 +160,7 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
             );
 
         let ctx = DispatchContext {
+            attempt: 1,
             service_instance_id: self.service_instance_id,
             source_service_instance_id,
             instance_seq: seq,
@@ -258,12 +168,11 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
             message_id,
             trigger_name: self.name,
             payload: Arc::new(payload),
-            handler: self.handler.clone(),
-            runtime_facts: self.runtime_facts.clone(),
-            retry_policy: effective_policy.restart_policy,
         };
 
-        let chain = self.build_chain();
+        let middleware = self.middleware.clone();
+        let handler = self.handler.clone();
+        let runtime_facts = self.runtime_facts.clone();
         let trigger_name = self.name;
         let service_instance_id = self.service_instance_id;
         let dispatch_timeout = effective_policy.dispatch_timeout;
@@ -271,7 +180,13 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
         let dispatch_task = context::spawn_with_context(async move {
             let dispatch = with_provider_runtime_phase(
                 ProviderRuntimePhase::TriggerDispatchResolve,
-                chain(ctx),
+                run_dispatch(
+                    ctx,
+                    &middleware,
+                    handler,
+                    effective_policy.restart_policy,
+                    runtime_facts.as_ref(),
+                ),
             );
             let result = run_dispatch_with_timeout(
                 dispatch,
@@ -306,8 +221,9 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
         runtime_facts: Option<TriggerRuntimeFactsHandle>,
         handle: JoinHandle<anyhow::Result<()>>,
     ) -> BoxFuture<'static, DispatchTaskOutcome> {
+        // The owner may drop the in-flight set before polling this observer.
+        let mut handle = AbortOnDropJoinHandle::new(handle);
         Box::pin(async move {
-            let mut handle = AbortOnDropJoinHandle::new(handle);
             match handle.join().await {
                 Ok(Ok(())) => {
                     if let Some(runtime_facts) = &runtime_facts {
@@ -327,7 +243,7 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
                             message_id = ?failure.message_id(),
                             trigger_failure_kind = %failure.kind().as_str(),
                             error = %failure,
-                            "Dispatch chain completed with typed failure"
+                            "Dispatch completed with typed failure"
                         );
                         Err(failure)
                     }
@@ -351,7 +267,7 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
                             message_id = %message_id,
                             trigger_failure_kind = %failure.kind().as_str(),
                             error = %failure,
-                            "Dispatch chain completed with error"
+                            "Dispatch completed with error"
                         );
                         Err(failure)
                     }
@@ -386,54 +302,6 @@ impl<P: Send + Sync + 'static> TriggerRunner<P> {
                 }
             }
         })
-    }
-
-    // -----------------------------------------------------------------------
-    // Dispatch pipeline
-    // -----------------------------------------------------------------------
-
-    /// Build the interceptor call chain as a `'static` boxed closure.
-    ///
-    /// Each interceptor `Arc` is cloned so the resulting closure owns all
-    /// references and can be safely moved into `tokio::spawn`.
-    pub(super) fn build_chain(
-        &self,
-    ) -> Box<dyn FnOnce(DispatchContext<P>) -> BoxFuture<'static, anyhow::Result<()>> + Send> {
-        // Terminal node: convert DispatchContext -> TriggerContext and call handler
-        let terminal: Box<
-            dyn FnOnce(DispatchContext<P>) -> BoxFuture<'static, anyhow::Result<()>> + Send,
-        > = Box::new(|ctx: DispatchContext<P>| {
-            Box::pin(async move {
-                let trigger_ctx = TriggerContext::new(
-                    ctx.service_instance_id,
-                    ctx.generation,
-                    ctx.instance_seq,
-                    TriggerMessage {
-                        message_id: ctx.message_id,
-                        source_service_instance_id: ctx.source_service_instance_id,
-                        timestamp: Timestamp::now(),
-                        payload: ctx.payload,
-                    },
-                );
-                (ctx.handler)(trigger_ctx).await
-            }) as BoxFuture<'static, anyhow::Result<()>>
-        });
-
-        // Clone Arc references so the chain is 'static and Send
-        let interceptor_arcs: Vec<Arc<dyn TriggerInterceptor<P>>> = self.interceptors.to_vec();
-
-        // Fold from back to front, wrapping each interceptor around the previous
-        interceptor_arcs
-            .into_iter()
-            .rev()
-            .fold(terminal, |next, interceptor| {
-                Box::new(move |ctx| {
-                    Box::pin(async move {
-                        let next_fn: Next<'_, P> = Box::new(|ctx| next(ctx));
-                        interceptor.intercept(ctx, next_fn).await
-                    }) as BoxFuture<'static, anyhow::Result<()>>
-                })
-            })
     }
 }
 
