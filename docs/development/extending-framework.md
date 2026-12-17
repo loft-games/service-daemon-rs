@@ -98,32 +98,11 @@ Provider templates (like `Notify` or `Queue`) generate specialized struct bodies
 
 ## 3. Internal Trigger Interceptors
 
-The trigger runner uses an internal composable, onion-model middleware layer.
-Public interceptor registration is not exposed yet; treat these types as runtime internals unless a builder-level registration API is added.
-The implementation is split across `service-daemon/src/core/trigger_runner/dispatch.rs` and `interceptors.rs`; see [Development Trigger Interceptors](trigger-interceptors.md) for the internal reference.
-
-1. **Implementation**: Built-in interceptors define `intercept(ctx, next)`.
-2. **Registration**: The runner installs framework-owned interceptors during construction.
-3. **Flow**: Interceptors execute in order and decide when to call `next(ctx).await`.
-
-```rust
-pub struct MyInterceptor;
-
-impl<P: Send + Sync + 'static> TriggerInterceptor<P> for MyInterceptor {
-    fn intercept<'a>(
-        &'a self,
-        ctx: DispatchContext<P>,
-        next: Next<'a, P>,
-    ) -> BoxFuture<'a, anyhow::Result<()>> {
-        Box::pin(async move {
-            let start = std::time::Instant::now();
-            let result = next(ctx).await;
-            tracing::info!("Dispatch took {:?}", start.elapsed());
-            result
-        })
-    }
-}
-```
+Implement `TriggerMiddleware<P>` inside the runner with `async fn before` and
+`async fn after`. A factory creates one instance per event. The runner calls its
+hooks on every attempt and owns tracing, retry, and cancellation. Registration
+is internal. See [Trigger middleware](trigger-interceptors.md) for an example
+and the rules for skipping, failing, and releasing resources.
 
 ## 4. Modifying Registry Mechanics
 

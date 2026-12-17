@@ -75,7 +75,6 @@ remain responsible for in-flight business work across reload.
 ## 5. Extending hosts (advanced)
 
 The built-in hosts are `SignalHost`, `TopicHost`, `CronHost`, `WatchHost`. The
-internal interceptor/middleware pipeline (`TriggerInterceptor`) is **not** a public
-registration API. The supported extension point for custom event sources is
+runner manages `TriggerMiddleware` registration internally. The supported extension point for custom event sources is
 implementing `TriggerHost<T>` yourself — see the `sd-macro-development` skill and
 the framework's maintainer docs for that path.

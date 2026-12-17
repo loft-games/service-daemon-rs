@@ -208,12 +208,12 @@ The main internal modules are:
   - **Allocation behavior**: Uses 1-byte enums for levels and `Cow<'static, str>` for metadata. Tracing IDs use UUID-backed service instance fields and numeric sequence fields instead of heap-allocated composite strings.
 - **`core/triggers.rs`**: Built-in trigger hosts (Cron, Queues, Watchers). Each host manages its own resource lifecycle via `setup` and `handle_step`.
 - **`core/diagnostics.rs`**: Internal observation store for generation, service, and lane aggregates. Public APIs receive only distilled read-only snapshots.
-- **`core/trigger_runner/`**: Event loop driver and interceptor pipeline.
+- **`core/trigger_runner/`**: Event loop driver and staged middleware pipeline.
   - `mod.rs`: `TriggerRunner` construction and module boundary.
   - `event_loop.rs`: host polling, transition handling, shutdown/reload event loop.
-  - `dispatch.rs`: dispatch context, interceptor trait, in-flight task observation, and chain builder.
+  - `dispatch.rs`: dispatch context, admission, policy snapshot, timeout, and in-flight task observation.
   - `failure.rs`: typed trigger dispatch failure taxonomy.
-  - `interceptors.rs`: built-in tracing and retry interceptors.
+  - `interceptors.rs`: event-local middleware, attempt scheduling, tracing and retry.
   - `scaling.rs`: elastic scale monitor and pressure calculations.
   - `drain.rs`: shutdown drain timeout/outcome recording.
   - `message_id.rs`: UUID v7 trigger message id generation.
@@ -326,6 +326,6 @@ The system uses a unified messaging layer for all cross-service events:
 - **TriggerContext**: Provides execution-specific identity, including the current `service_instance_id`, generation, and a monotonic `instance_seq`, while wrapping the incoming `TriggerMessage`. Custom trigger engines that construct contexts manually must preserve that identity.
 - **Provider Methods**: Services emit events by calling provider instance methods directly (e.g. `notifier.notify()`, `queue.push(...)`) after resolving the provider via DI resolution.
 - **TriggerRunner**: Ensures that every trigger execution is wrapped in a tracing span that preserves the original event's context (Source, Message, and Instance). The runner also owns in-flight dispatch observation so completed failures and panics return to the service supervisor.
-- **Interceptor Pipeline**: `TriggerInterceptor<P>` layers execute in an onion model -- each interceptor wraps the next and decides if, when, and how many times to call it. Built-in interceptors handle tracing spans (`TracingInterceptor`) and exponential-backoff retry (`RetryInterceptor`). Public user-defined interceptor registration is not exposed yet.
+- **Middleware**: `TriggerRunner` shares factories and creates independent instances for each event. Each attempt calls `before` in order, runs the handler if all layers continue, then calls `after` in reverse for the entered prefix. Iteration keeps the runner's call depth constant as layers accumulate. The runner retains the instances across retry waits within the same tracing span. Registration is internal.
 
 [Back to README](../../README.md)

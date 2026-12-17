@@ -37,7 +37,7 @@ pub async fn cleanup_handler() -> anyhow::Result<()> {
 
 Triggers follow a decoupled **Policy-Engine** architecture:
 
-- **Engine (Generic)**: The `TriggerRunner` manages the main event loop, interceptor pipeline, and standard shutdown/reload handling. Built-in interceptors (`TracingInterceptor`, `RetryInterceptor`) provide tracing and retry.
+- **Engine (Generic)**: The `TriggerRunner` manages the event loop, [dispatch and retries](interceptor-middleware.md), tracing, shutdown, and reload.
 - **Policy (Specific)**: Defines *how* to wait for the next event. Each trigger type (Cron, Queue, etc.) implements its own policy via the `TriggerHost` trait's `setup` (one-time initialization) and `handle_step` (per-event waiting) methods.
 
 ### The `TriggerTransition` Protocol
@@ -173,7 +173,7 @@ Individual trigger handler failures (returning `Err`) are automatically retried 
 
 ### How it works
 When a handler fails:
-1. The built-in `RetryInterceptor` catches the error and manages retry logic with a `BackoffController`.
+1. `TriggerRunner` finishes the attempt and uses `BackoffController` to schedule retries.
 2. The payload is shared via `Arc` internally -- retries **never** deep-copy business data.
 3. Errors are automatically logged with structured context.
 4. Shutdown and reload signals interrupt backoff waits cleanly -- no hanging retries and no false failure report during lifecycle cancellation.

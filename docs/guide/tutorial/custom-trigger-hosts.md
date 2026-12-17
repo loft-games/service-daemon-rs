@@ -18,7 +18,7 @@ To create a custom trigger, you implement the **`TriggerHost<T>`** trait.
 
 Triggers are split into two parts:
 
-1. **Engine (Framework)**: The `TriggerRunner` handles the infinite loop, interceptor pipeline (tracing, retry with backoff), standard shutdown logic, and **optional concurrent dispatch** -- dispatching handlers asynchronously via `tokio::spawn` with semaphore-gated concurrency, enabled only when the template declares a `ScalingPolicy` via `TriggerHost::scaling_policy()`.
+1. **Engine (Framework)**: `TriggerRunner` handles the event loop, tracing, retries with backoff, shutdown, and **optional concurrent dispatch**. It spawns handlers with `tokio::spawn` and uses a semaphore to enforce the concurrency limit.
 2. **Policy (Your Host)**: Defines only *how to initialize* (`setup`) and *how to wait* for the next event (`handle_step`).
 
 
@@ -153,7 +153,7 @@ impl<T> TriggerHost<T> for MyCustomHost {
 ```
 
 > [!CAUTION]
-> If you override the service loop, you lose the framework's automatic traceability (monotonically increasing IDs, tracing spans), interceptor pipeline, and retry logic unless you implement them manually. Use this only when `handle_step` cannot represent the integration.
+> Overriding the service loop makes your host responsible for event identity, tracing spans, middleware, and retry logic. Use this only when `handle_step` cannot represent the integration.
 
 ---
 

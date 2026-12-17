@@ -37,5 +37,5 @@ repeated retries.
 
 ## Reaching for interceptors as a public API
 
-`TriggerInterceptor` is internal — there is no public registration hook. To add a
+`TriggerMiddleware` and its registration are internal. To add a
 new event source, implement `TriggerHost<T>` (a maintainer/extension task).

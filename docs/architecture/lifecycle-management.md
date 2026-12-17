@@ -101,7 +101,7 @@ The supervisor includes a compact per-generation summary in the outcome tracing 
 `last_exit_kind` and `last_restart_decision` are intentionally separate lifecycle facts. Service generations that return `Ok(())` without a shutdown or reload control signal record `NormalExit` plus normal-exit backoff; reloads record an immediate restart decision; recoverable service errors and trigger retry exhaustion record recoverable backoff; service or trigger dispatch panics record panic backoff; isolated startup failures record isolated-startup backoff. Fatal service errors, provider-init terminal errors, and shutdown exits do not synthesize a restart decision because they bypass the restart loop.
 
 ### 1.5. `BackoffController` Internals
-The `BackoffController` is a stateful abstraction shared by both `ServiceSupervisor` and `TriggerRunner` (via `RetryInterceptor`). 
+`ServiceSupervisor` and `TriggerRunner` each use `BackoffController` to track failures and compute delays. The runner finishes the current attempt's middleware callbacks before waiting for a retry.
 
 #### State Management
 - **Delay Tracking**: Calculates `min(max_delay, initial_delay * multiplier^power)`.
